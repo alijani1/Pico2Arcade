@@ -150,7 +150,16 @@ struct xl_timing_tag { typedef const struct dvi_timing *pimoroni::DVHSTX::*type;
 template <typename Tag, typename Tag::type M> struct xl_member_of { friend typename Tag::type xl_member(Tag) { return M; } };
 template struct xl_member_of<xl_timing_tag, &pimoroni::DVHSTX::timing_mode>;
 static struct dvi_timing xl_timing_ram;
+/* (Also: the DMA first on the bus. Only in a game, HDMI lost sync every few
+ * seconds (bench 2026-12-11, the arcade and Pico2Atari8 alike, never on the
+ * game list): then both cores hammer SRAM (the emulator, the render, the
+ * LCD's scaler) and the HSTX's DMA, round-robin with them, can fall behind
+ * the HSTX FIFO - the TMDS stream breaks without the driver noticing (no
+ * stream restart). dvhstx doesn't set the bus priority; PicoDVI does, for
+ * this. The other DMA users - the LCD's SPI, I2S - are a few MB/s.) */
+#include "hardware/structs/bus_ctrl.h"
 static void xl_timing_to_ram(void) {
+  bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_DMA_W_BITS | BUSCTRL_BUS_PRIORITY_DMA_R_BITS;
   const struct dvi_timing *t = hdmi.*xl_member(xl_timing_tag());
   if (!t || t == &xl_timing_ram) return;
   xl_timing_ram = *t;
@@ -2086,6 +2095,9 @@ void Video::fps_stats_tick(void) {
                   (unsigned long)us, us / 10000.0, (unsigned long)lines,
                   (unsigned long)(fr - last_hdmi_frames),
                   (unsigned long)(g_hdmi_render_n ? g_hdmi_render_us / g_hdmi_render_n : 0));
+#ifdef PICO_DUO_XL
+    const uint32_t render_us = g_hdmi_render_n ? g_hdmi_render_us / g_hdmi_render_n : 0;
+#endif
     g_hdmi_render_us = g_hdmi_render_n = 0;
 #ifdef PICO_DUO_XL
     const uint32_t hdmi_frames_s = fr - last_hdmi_frames;
@@ -2098,6 +2110,8 @@ void Video::fps_stats_tick(void) {
     Serial.printf("[video] LCD %lu frames, %lu skipped (the one before still going out); longest line callback %lu us\n",
                   (unsigned long)(lcd_frames - last_lcd), (unsigned long)(lcd_skipped - last_skip), (unsigned long)mx);
     /* (the debug UART: the same in one line - under 60 HDMI frames = stream restarts) */
+    xl_dbg("[xl] %6lu ms  game: emu %.2f ms/frame, render %lu us/frame\n", (unsigned long)now, emu_ms,
+           (unsigned long)render_us);
     xl_dbg("[xl] %6lu ms  game: screen %.1f emu %.1f fps, HDMI %lu frames, line IRQ %lu us/s (longest %lu), LCD %lu (+%lu skipped), XIP miss %luk/s\n",
            (unsigned long)now, scr_fps, emu_fps, (unsigned long)hdmi_frames_s, (unsigned long)us,
            (unsigned long)mx, (unsigned long)(lcd_frames - last_lcd), (unsigned long)(lcd_skipped - last_skip),
