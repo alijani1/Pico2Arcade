@@ -102,6 +102,24 @@ static volatile bool g_hdmi = false;
 #define A8_SOUND_HDMI 0                  /* 1: sound over HDMI from start-up */
 #endif
 static bool g_hdmi_wanted = A8_SOUND_HDMI;
+/* The Duo Ultimate XL PCB: Auto = HDMI and the codec at once. Its HDMI
+ * hot-plug goes to the ESP32-C3 only, so the game can't tell a TV is there;
+ * the sound goes both ways instead - the codec as ever (headphones if
+ * plugged in, else the speaker: pico_audio_poll), and each sample also into
+ * the HDMI ring (pico_audio_push), which video.cpp's feed takes into packets
+ * as for HDMI alone. The codec's I2S paces the game; the HDMI ring follows
+ * (both clocks come from the one crystal - the little drift there is: a
+ * sample doubled per block while the ring is under a quarter, samples
+ * dropped when it is full). The manual settings are as before (HDMI: HDMI
+ * only; headphones / speaker / both: the codec only). */
+#if defined(PICO_DUO_XL) && !defined(A8_AUTO_BOTH)
+#define A8_AUTO_BOTH 1
+#endif
+#ifndef A8_AUTO_BOTH
+#define A8_AUTO_BOTH 0
+#endif
+static volatile bool g_both = false;
+static void update_both(void);
 #endif
 
 static void i2s_start(int rate) {
@@ -155,6 +173,9 @@ extern "C" void pico_audio_init(int sample_rate) {
     i2s_start(sample_rate);             /* BCLK first: the codec's PLL locks to it */
     g_sample_rate = sample_rate;
     g_started = true;
+#ifdef A8_HDMI_AUDIO
+    update_both();
+#endif
     if (!g_codec_ok) return;
     if (!g_codec.configure((uint32_t)sample_rate * 32, (uint32_t)sample_rate)) {
         Serial.println("[audio] codec configure FAILED (no clock solution?)");
@@ -175,6 +196,7 @@ extern "C" void pico_audio_init(int sample_rate) {
         g_hhead = g_htail = 0;
         g_hdmi = true;
         Serial.printf("[audio] sound: HDMI (48000 Hz)%c", 10);
+        update_both();
     }
 #endif
 }
@@ -283,6 +305,17 @@ extern "C" void pico_audio_set_hdmi(int on_) {
     g_min_queued = 1 << 30;
     g_stretched = 0;
     Serial.printf("[audio] sound: %s%c", g_hdmi ? "HDMI (48000 Hz)" : "Fruit Jam", 10);
+    update_both();
+}
+/* Auto (A8_AUTO_BOTH): HDMI as well as the codec - not with HDMI alone, a
+ * fixed codec output, or a mode with no room for sound. */
+static void update_both(void) {
+    const bool both = A8_AUTO_BOTH && g_started && !g_hdmi && g_output_mode == 0 && a8_display_hdmi_audio();
+    if (both == g_both) return;
+    if (both) g_htail = g_hhead;         /* the ring from empty */
+    __dmb();
+    g_both = both;
+    Serial.printf("[audio] Auto: HDMI as well %s%c", both ? "on" : "off", 10);
 }
 extern "C" void pico_audio_toggle_hdmi(void) { pico_audio_set_hdmi(!g_hdmi); }
 /* Pico2Arcade (video.cpp's feed): the HDMI ring's rate (the game's) and fill. */
@@ -354,6 +387,22 @@ extern "C" size_t __not_in_flash_func(pico_audio_push)(const void *data, size_t 
     if (!g_menu_deep && queued + (int)nsamp * up > RING_GAME) return 0;   /* (a game: as deep as before) */
     uint32_t block[128 * 2];
     int nb = 0;
+#ifdef A8_HDMI_AUDIO
+    /* Auto on the XL (g_both): each sample into the HDMI ring as well, at the
+     * game's rate, as deep as the I2S ring (in samples of the game's), so
+     * the two come out together. */
+    const bool both = g_both;
+    uint32_t hhead = g_hhead;
+    int hroom = 0;
+    bool hdup = false;
+    if (both) {
+        const int cap = g_menu_deep ? HDMI_RING : RING_GAME / up;
+        const int hq = (int)(hhead - g_htail);
+        hroom = cap - hq;
+        hdup = hq < cap / 4;             /* running low (the HDMI clock a hair fast): one sample twice */
+    }
+    const bool hmute = !g_amp_on;
+#endif
     for (size_t i = 0; i < nsamp; i++) {
         int32_t x = (int32_t)samples[i] - 32768;        /* now -32768..32767 */
         g_dc_y1 += ((x - g_dc_x1) << 8) - (g_dc_y1 >> 10);   /* y = x - x1 + (1 - 1/1024) y1 */
@@ -364,7 +413,21 @@ extern "C" size_t __not_in_flash_func(pico_audio_push)(const void *data, size_t 
         uint32_t w = (uint16_t)s | ((uint32_t)(uint16_t)s << 16);
         block[nb++] = w;
         if (up > 1) block[nb++] = w;
+#ifdef A8_HDMI_AUDIO
+        if (both && hroom > 0) {         /* (full: the HDMI clock a hair slow - dropped) */
+            const int16_t hs = hmute ? 0 : (int16_t)s;
+            g_hring[hhead++ % HDMI_RING] = hs;
+            hroom--;
+            if (hdup && hroom > 0) { g_hring[hhead++ % HDMI_RING] = hs; hroom--; hdup = false; g_stretched++; }
+        }
+#endif
     }
+#ifdef A8_HDMI_AUDIO
+    if (both) {
+        __dmb();                         /* the samples before the index (the feed reads) */
+        g_hhead = hhead;
+    }
+#endif
     g_i2s.write((const uint8_t *)block, nb * 4);
     return nsamp * 2;
 }
@@ -406,6 +469,9 @@ extern "C" void pico_audio_poll(void) {
 
 extern "C" void pico_audio_set_output(int mode) {
     g_output_mode = mode & 3;
+#ifdef A8_HDMI_AUDIO
+    update_both();
+#endif
     if (!g_codec.ready()) return;
     PicoTlv320::Output o = wanted_output();
     g_codec.setOutput(o);
@@ -497,11 +563,21 @@ extern "C" void pico_audio_report(void) {
         return;
     }
 #endif
+    char both[64] = "";
+#ifdef A8_HDMI_AUDIO
+    if (g_both) {                        /* Auto on the XL: HDMI as well ("stretched": its ring's doubled samples) */
+        static uint32_t last_gaps2 = 0;
+        const uint32_t gaps = a8_display_hdmi_audio_gaps();
+        snprintf(both, sizeof both, " + HDMI (ring %d, %lu gaps)", (int)(g_hhead - g_htail),
+                 (unsigned long)(gaps - last_gaps2));
+        last_gaps2 = gaps;
+    }
+#endif
     report_line("[audio] %d Hz, ring low %d of %d samples, %lu stretched, %lu under-runs, "
-                  "volume %d %%, %s%s\n",
+                  "volume %d %%, %s%s%s\n",
                   g_sample_rate, minq > RING_SAMPLES ? -1 : minq, RING_SAMPLES,
                   (unsigned long)str, (unsigned long)under, g_volume_pct,
-                  output_name(g_codec.output()), g_amp_on ? "" : " (muted)");
+                  output_name(g_codec.output()), both, g_amp_on ? "" : " (muted)");
 }
 
 #ifdef A8_MENU_MUSIC
@@ -581,6 +657,8 @@ static bool menu_tick(repeating_timer_t *) {
     if (g_menu && g_hdmi) {
         menu_fill();
         video_hdmi_audio_poll();
+    } else if (g_menu && g_both) {
+        video_hdmi_audio_poll();         /* Auto on the XL: the copy (menu_fill's, from the list's polling) into packets */
     }
 #endif
     return true;

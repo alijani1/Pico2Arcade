@@ -131,6 +131,34 @@ static uint16_t frame_buf[GAME_W * GAME_H];
 
 static pimoroni::DVHSTX hdmi;
 
+#ifdef PICO_DUO_XL
+/* The driver's line interrupt reads its mode's timing (*timing_mode: porches,
+ * sync, active pixels) on every line, from a const table in flash. With the
+ * flash clock at 80 MHz (xl_set_flash_clock) and the XIP cache shared with
+ * the emulator, a miss there can hold the interrupt past its line: the DMA
+ * runs a stale buffer, the driver restarts its stream, and the display loses
+ * sync for a moment - HDMI dropping out every few seconds on the bench,
+ * 2026-12-11 (the adapter's HDMI didn't: its hdmi_out.cpp,
+ * keep_running_during_flash_writes, has had this copy all along). A copy in
+ * RAM, pointed to right after each init (hdmi_start). Everything else the
+ * interrupt and the sound feed touch per line or packet is in RAM already
+ * (checked in the .elf: the handlers, hdmi_line, the queue, the islands, the
+ * maps and palettes). timing_mode is private: reached the standard way, an
+ * explicit instantiation (which skips access checks) handing out its
+ * member pointer. */
+struct xl_timing_tag { typedef const struct dvi_timing *pimoroni::DVHSTX::*type; friend type xl_member(xl_timing_tag); };
+template <typename Tag, typename Tag::type M> struct xl_member_of { friend typename Tag::type xl_member(Tag) { return M; } };
+template struct xl_member_of<xl_timing_tag, &pimoroni::DVHSTX::timing_mode>;
+static struct dvi_timing xl_timing_ram;
+static void xl_timing_to_ram(void) {
+  const struct dvi_timing *t = hdmi.*xl_member(xl_timing_tag());
+  if (!t || t == &xl_timing_ram) return;
+  xl_timing_ram = *t;
+  __dmb();
+  hdmi.*xl_member(xl_timing_tag()) = &xl_timing_ram;   /* (one word: the interrupt sees one or the other, the same values) */
+}
+#endif
+
 /* The menus' canvas. fillScreen() fills TFT_eSPI's _width x _height, which a
  * sprite leaves at the panel size of the build flags (240 x 320 — init() never
  * runs on it), so it takes its real size (as Pico2Atari8's A8Canvas). */
@@ -263,6 +291,9 @@ static inline __attribute__((always_inline)) void hdmi_fill(uint32_t *d, int n, 
 
 /* Diagnosis: the line interrupt's time and calls (the stats line, once a second). */
 static volatile uint32_t hdmi_irq_us = 0, hdmi_irq_lines = 0;
+#ifdef PICO_DUO_XL
+static volatile uint32_t hdmi_irq_max = 0;   /* the longest line callback since the last stats line (us) */
+#endif
 /* core 0's render time per frame (galagino.cpp update_screen), for the same line */
 volatile uint32_t g_hdmi_render_us = 0, g_hdmi_render_n = 0;
 
@@ -272,8 +303,12 @@ static void __not_in_flash_func(hdmi_line)(uint32_t v_scanline, uint32_t active_
   (void)v_scanline;
   const uint32_t t0 = timer_hw->timerawl;
   hdmi_line_body(active_line, dst);
-  hdmi_irq_us += timer_hw->timerawl - t0;
+  const uint32_t dt = timer_hw->timerawl - t0;
+  hdmi_irq_us += dt;
   hdmi_irq_lines++;
+#ifdef PICO_DUO_XL
+  if (dt > hdmi_irq_max) hdmi_irq_max = dt;
+#endif
 }
 
 /* The game rows, made once each into line_cache (and copied out for a row
@@ -705,6 +740,9 @@ static void hdmi_start(int m) {
   if (hdmi_ok) {
     out_words = hdmi.get_width() / 2;
     out_lines = hdmi.get_height();
+#ifdef PICO_DUO_XL
+    xl_timing_to_ram();
+#endif
   }
   hdmi_geometry();
   __dmb();
@@ -1678,11 +1716,13 @@ extern "C" void video_xl_service(void) {
       const uint32_t fr = hdmi.get_frame_count(), us = hdmi_irq_us;
       hdmi_irq_us = 0;
       hdmi_irq_lines = 0;
-      Serial.printf("[video] menu: HDMI %lu frames, line IRQ %.1f%%, LCD %lu frames, heap %d\n",
-                    (unsigned long)(fr - last_fr), us / 10000.0, (unsigned long)(lcd_frames - last_lcd),
-                    rp2040.getFreeHeap());
-      xl_dbg("[xl] %6lu ms  menu: HDMI %lu frames/s, line IRQ %lu us/s, LCD %lu frames, heap %d\n",
-             (unsigned long)now, (unsigned long)(fr - last_fr), (unsigned long)us,
+      const uint32_t mx = hdmi_irq_max;
+      hdmi_irq_max = 0;
+      Serial.printf("[video] menu: HDMI %lu frames, line IRQ %.1f%% (longest %lu us), LCD %lu frames, heap %d\n",
+                    (unsigned long)(fr - last_fr), us / 10000.0, (unsigned long)mx,
+                    (unsigned long)(lcd_frames - last_lcd), rp2040.getFreeHeap());
+      xl_dbg("[xl] %6lu ms  menu: HDMI %lu frames/s, line IRQ %lu us/s (longest %lu us), LCD %lu frames, heap %d\n",
+             (unsigned long)now, (unsigned long)(fr - last_fr), (unsigned long)us, (unsigned long)mx,
              (unsigned long)(lcd_frames - last_lcd), rp2040.getFreeHeap());
       last = now;
       last_fr = fr;
@@ -2047,11 +2087,21 @@ void Video::fps_stats_tick(void) {
                   (unsigned long)(fr - last_hdmi_frames),
                   (unsigned long)(g_hdmi_render_n ? g_hdmi_render_us / g_hdmi_render_n : 0));
     g_hdmi_render_us = g_hdmi_render_n = 0;
+#ifdef PICO_DUO_XL
+    const uint32_t hdmi_frames_s = fr - last_hdmi_frames;
+#endif
     last_hdmi_frames = fr;
 #ifdef PICO_DUO_XL
     static uint32_t last_lcd = 0, last_skip = 0;
-    Serial.printf("[video] LCD %lu frames, %lu skipped (the one before still going out)\n",
-                  (unsigned long)(lcd_frames - last_lcd), (unsigned long)(lcd_skipped - last_skip));
+    const uint32_t mx = hdmi_irq_max;
+    hdmi_irq_max = 0;
+    Serial.printf("[video] LCD %lu frames, %lu skipped (the one before still going out); longest line callback %lu us\n",
+                  (unsigned long)(lcd_frames - last_lcd), (unsigned long)(lcd_skipped - last_skip), (unsigned long)mx);
+    /* (the debug UART: the same in one line - under 60 HDMI frames = stream restarts) */
+    xl_dbg("[xl] %6lu ms  game: screen %.1f emu %.1f fps, HDMI %lu frames, line IRQ %lu us/s (longest %lu), LCD %lu (+%lu skipped), XIP miss %luk/s\n",
+           (unsigned long)now, scr_fps, emu_fps, (unsigned long)hdmi_frames_s, (unsigned long)us,
+           (unsigned long)mx, (unsigned long)(lcd_frames - last_lcd), (unsigned long)(lcd_skipped - last_skip),
+           (unsigned long)((acc - hit) / 1000));
     last_lcd = lcd_frames;
     last_skip = lcd_skipped;
 #endif
