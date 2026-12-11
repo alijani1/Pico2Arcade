@@ -130,6 +130,9 @@ static uint16_t frame_buf[GAME_W * GAME_H];
 #include "hardware/gpio.h"
 
 static pimoroni::DVHSTX hdmi;
+#if defined(PICO_DUO_XL) && !defined(XL_HDMI_NO_AUDIO)
+#define XL_HDMI_NO_AUDIO 0               /* 1: HDMI without sound (a split test) */
+#endif
 
 #ifdef PICO_DUO_XL
 /* The driver's line interrupt reads its mode's timing (*timing_mode: porches,
@@ -734,12 +737,22 @@ static void hdmi_start(int m) {
    * codec): switching the sound to HDMI then restarts nothing (Pico2Atari8:
    * restarting DVI <-> HDMI lost the picture on a display). A mode with no
    * room for it: picture only. */
+#if defined(PICO_DUO_XL) && XL_HDMI_NO_AUDIO
+  /* -DXL_HDMI_NO_AUDIO=1, a split test (HDMI losing sync in games, bench
+   * 2026-12-11): picture only - no data islands (DVI) - as for a mode with
+   * no room for sound, below. */
+  hdmi_ok = false;
+  hdmi_audio_on = false;
+  if (true) {
+    Serial.printf("[video] HDMI sound off (XL_HDMI_NO_AUDIO): picture only\n");
+#else
   hdmi.enable_audio(HDMI_AUDIO_RATE);
   hdmi_audio_frame = 0;
   hdmi_ok = hdmi.init(HDMI_MODES[m].w, HDMI_MODES[m].h, pimoroni::DVHSTX::MODE_RGB565, false, pins);
   hdmi_audio_on = hdmi_ok;
   if (!hdmi_ok) {
     Serial.printf("[video] HDMI sound doesn't fit %s: picture only\n", HDMI_MODES[m].name);
+#endif
     hdmi.enable_audio(0);
     hdmi_ok = hdmi.init(HDMI_MODES[m].w, HDMI_MODES[m].h, pimoroni::DVHSTX::MODE_RGB565, false, pins);
   }
