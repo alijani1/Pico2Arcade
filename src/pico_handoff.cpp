@@ -40,6 +40,9 @@ extern "C" void handoff_flags_write(int flags) {
 #ifdef PICO_HDMI
 extern "C" void pico_config_flush(void);   /* pico_config.cpp: HDMI saves the settings only now */
 #endif
+#ifdef PICO_DUO_XL
+#include "pico_board.h"                     /* video_xl_quiesce, xl_dbg */
+#endif
 
 extern "C" void handoff_relaunch_arcade(void) {
 #ifdef PICO_HDMI
@@ -48,6 +51,10 @@ extern "C" void handoff_relaunch_arcade(void) {
     Serial.println("[handoff] relaunch arcade");
     watchdog_hw->scratch[HANDOFF_SCRATCH_ARCADE] = HANDOFF_ARCADE_MAGIC;
     delay(50);
+#ifdef PICO_DUO_XL
+    xl_dbg("[handoff] relaunch arcade\n");
+    video_xl_quiesce();                     /* no LCD byte cut in half by the reset */
+#endif
     rp2040.reboot();
 }
 
@@ -58,5 +65,9 @@ extern "C" void handoff_exit_to_cartreader(void) {
     Serial.println("[handoff] exit to CartReader");
     watchdog_hw->scratch[HANDOFF_SCRATCH_ARCADE] = 0;
     delay(50);
+#ifdef PICO_DUO_XL
+    xl_dbg("[handoff] exit to the adapter\n");
+    video_xl_quiesce();                     /* no LCD byte cut in half by the reset */
+#endif
     rp2040.reboot();
 }

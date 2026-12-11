@@ -505,6 +505,7 @@ extern "C" void pico_input_init(void) {
                               g_pins.fireb, g_pins.fireb2, g_pins.fireb3,
                               g_pins.joy_click };
 #ifdef PICO_DUO_XL
+    xl_dbg_begin();      /* the debug UART (XL_DEBUG_UART builds) */
     xl_expBegin();       /* the expander's buttons (and the USB-A ports' 5 V on) */
     for (int p : tablePins) if (p >= 0 && p < XL_EXP_PIN_BASE) pinMode(p, INPUT_PULLUP);
 #else

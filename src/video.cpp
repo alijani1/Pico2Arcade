@@ -59,6 +59,9 @@ static int push_x_off = 0;
 static const int LANDSCAPE_H = 240;
 #  define LANDSCAPE_WIDE 1
 static void xl_lcd_to_game(void);                      /* hdmi_game_start: the canvas goes */
+/* core 0 renders a game frame (from the HDMI vertical blank to Video::write's
+ * last strip): the LCD's timer makes no game band meanwhile */
+static volatile bool lcd_render_busy = false;
 extern "C" bool pico_input_xl_held(int bit);           /* pico_input.cpp: an expander button down */
 #endif
 
@@ -764,6 +767,9 @@ static void hdmi_game_start(void) {
   hdmi_game = true;
   ov_until = millis() + 3000;                         /* the Scale / Width shown at the start */
   Serial.printf("[video] HDMI: game picture (heap free %d)\n", rp2040.getFreeHeap());
+#ifdef PICO_DUO_XL
+  xl_dbg("[xl] HDMI: game picture, heap %d\n", rp2040.getFreeHeap());
+#endif
 }
 
 /* Core 0, galagino.cpp update_screen: wait for the next HDMI frame. The
@@ -783,6 +789,9 @@ int video_hdmi_wait_vblank(void) {
   }
   const uint32_t gone = last ? f - last : 1;
   last = f;
+#ifdef PICO_DUO_XL
+  lcd_render_busy = true;                        /* the render starts: the LCD's timer waits (xl_lcd_tick) */
+#endif
   return gone > 4 ? 4 : (int)gone;               /* (a long stall: not a burst of frames) */
 }
 
@@ -1304,12 +1313,31 @@ static void downscale_288_to_240(const uint16_t *src, uint16_t *dst) {
  * software reset); a second init at 1.2 s (the USB-A ports' start-up dip can
  * reset the panel during the first, GameAdapterRGBPico main.cpp); the
  * backlight is always on. SPI at 120 MHz = clk_peri 240 / 2.
+ * (Since, after the first bench test, 2026-12-11 - HDMI tearing and clicks in
+ * games, the LCD dead after a launch:
+ *   - the timer is on an alarm pool of its own at the LOWEST priority: the
+ *     I2S DMA interrupt, the menu sound's 4 ms timer and USB all preempt it
+ *     (it was on the default pool, at their level);
+ *   - no game band is made while core 0 renders a frame (from the HDMI
+ *     vertical blank to Video::write's last strip): the render has the core
+ *     to itself and stays ahead of the beam; the LCD frame is made in the gap
+ *     after it. Game frames go out at the picture's width only (186 = 58 % of
+ *     the bytes of 320), a full-width one after a width change or a panel
+ *     init clears the sides;
+ *   - the canvas goes out only when it changed (a sum of it every 40 ms);
+ *   - after a software restart the constructor completes the stray bit the
+ *     start-up's SCK edge put into the panel, and every reboot waits for the
+ *     LCD to be idle first (video_xl_quiesce) - see xl_hold_lcd_clock.)
  * TODO: the overlay box (Show FPS, Scale / Width) is on HDMI only.
  * TODO: Portrait (the panel turned) is not offered: one landscape picture. */
 #include "hardware/structs/qmi.h"
 #include "hardware/structs/ioqspi.h"
 #include "hardware/sync.h"
+#include "hardware/watchdog.h"
+#include "hardware/uart.h"
+#include "hardware/irq.h"
 #include "pico/time.h"
+#include <stdarg.h>
 
 /* Flash (QMI) clock: the HDMI driver's clock setup (dvhstx's preinit, a
  * constructor at priority 101) sets clk_sys / 2 = 120 MHz - the flash chip's
@@ -1336,12 +1364,98 @@ __attribute__((constructor(110))) static void xl_flash_clock_init(void) { xl_set
 /* The LCD clock driven high from the very start (before anything switches
  * power or noise around): left floating until the LCD starts, a spike counted
  * as a clock edge for the CS-less panel - white screen (the adapter's
- * xlHoldLcdClock). From here on SCK is never floating nor low outside a write. */
+ * xlHoldLcdClock). From here on SCK is never floating nor low outside a write.
+ * After a software restart (always, for this image: rom_chain_image keeps the
+ * watchdog's reset reason) the panel was not reset - its reset is on RUN - but
+ * the GPIOs were: SCK dropped low (pull-down) and the line here raises it =
+ * one rising edge, one stray bit (mode 3 samples on the rising edge). With CS
+ * tied low nothing re-aligns the panel's bit counter: the LCD stayed on the
+ * adapter's last screen in the arcade, and white after the return (bench
+ * 2026-12-11). Seven more clocks complete that byte, MOSI and DC low = a NOP
+ * command - exactly as the adapter's xlHoldLcdClock (its a9df6c0). A power-up
+ * resets the panel with the chip, and it ignores the edge then: no clocks. */
 __attribute__((constructor)) static void xl_hold_lcd_clock(void) {
   gpio_init(TFT_SCLK);
   gpio_put(TFT_SCLK, 1);
   gpio_set_dir(TFT_SCLK, GPIO_OUT);
+  if (watchdog_caused_reboot()) {
+    gpio_init(TFT_MOSI); gpio_put(TFT_MOSI, 0); gpio_set_dir(TFT_MOSI, GPIO_OUT);
+    gpio_init(TFT_DC);   gpio_put(TFT_DC, 0);   gpio_set_dir(TFT_DC, GPIO_OUT);
+    for (int i = 0; i < 7; i++) {
+      gpio_put(TFT_SCLK, 0); busy_wait_us_32(1);
+      gpio_put(TFT_SCLK, 1); busy_wait_us_32(1);
+    }
+  }
 }
+
+/* ---- the debug UART (XL_DEBUG_UART) ---------------------------------------
+ * UART0 TX on GPIO 32, 115200 8N1 (COM14 on the bench, as the adapter's and
+ * Pico2Atari8's): the start-up steps, once a second the HDMI / LCD / game
+ * numbers, every 5 s the sound ring's, and a hard fault's registers. */
+#if XL_DEBUG_UART
+static bool xl_uart_up = false;
+static uint32_t xl_uart_peri = 0;
+static void xl_uart_puts(const char *s) {   /* raw, no locks: from a fault too */
+  for (; *s; s++) {
+    if (*s == '\n') uart_putc_raw(uart0, '\r');
+    uart_putc_raw(uart0, *s);
+  }
+}
+#endif
+extern "C" void xl_dbg_begin(void) {
+#if XL_DEBUG_UART
+  uart_init(uart0, 115200);
+  gpio_set_function(XL_DBG_TX_PIN, GPIO_FUNC_UART);
+  xl_uart_peri = clock_get_hz(clk_peri);
+  xl_uart_up = true;
+  xl_uart_puts("\n");
+  xl_dbg("[xl] Pico2Arcade (Duo XL) start at %lu ms, %s, sys %lu MHz, peri %lu MHz\n",
+         (unsigned long)millis(), watchdog_caused_reboot() ? "software restart" : "power-up",
+         (unsigned long)(clock_get_hz(clk_sys) / 1000000), (unsigned long)(xl_uart_peri / 1000000));
+#endif
+}
+extern "C" void xl_dbg(const char *fmt, ...) {
+#if XL_DEBUG_UART
+  if (!xl_uart_up) return;
+  if (clock_get_hz(clk_peri) != xl_uart_peri) {   /* xl_lcd_begin moved clk_peri 120 -> 240 MHz */
+    uart_tx_wait_blocking(uart0);
+    uart_set_baudrate(uart0, 115200);
+    xl_uart_peri = clock_get_hz(clk_peri);
+  }
+  char line[200];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof(line), fmt, ap);
+  va_end(ap);
+  xl_uart_puts(line);
+#else
+  (void)fmt;
+#endif
+}
+#if XL_DEBUG_UART
+/* A hard fault: where, on the UART (as the adapter's xlHardFaultC). */
+extern "C" void xl_hard_fault_c(uint32_t *sp, uint32_t exc_ret) {
+  char b[160];
+  snprintf(b, sizeof b, "\n[FAULT] core %lu  pc %08lx  lr %08lx  xpsr %08lx  cfsr %08lx  exc_return %08lx\n",
+           (unsigned long)get_core_num(), (unsigned long)sp[6], (unsigned long)sp[5],
+           (unsigned long)sp[7], (unsigned long)*(volatile uint32_t *)0xE000ED28, (unsigned long)exc_ret);
+  xl_uart_puts(b);
+  snprintf(b, sizeof b, "[FAULT] sp %08lx  bfar %08lx  mmfar %08lx\n", (unsigned long)(uintptr_t)sp,
+           (unsigned long)*(volatile uint32_t *)0xE000ED38, (unsigned long)*(volatile uint32_t *)0xE000ED34);
+  xl_uart_puts(b);
+  uart_tx_wait_blocking(uart0);
+  for (;;) {}
+}
+extern "C" __attribute__((naked)) void isr_hardfault(void) {
+  __asm volatile(
+    "mov r1, lr      \n"
+    "tst lr, #4      \n"
+    "ite eq          \n"
+    "mrseq r0, msp   \n"
+    "mrsne r0, psp   \n"
+    "b xl_hard_fault_c \n");
+}
+#endif
 
 extern SPIClassRP2040 spi;                  /* TFT_eSPI's SPI1 object (TFT_eSPI_RP2040.c) */
 #ifndef XL_TFT_ROTATION
@@ -1354,19 +1468,24 @@ extern SPIClassRP2040 spi;                  /* TFT_eSPI's SPI1 object (TFT_eSPI_
 #define XL_LCD_AGAIN_MS 1200                /* the second LCD init, after the USB-A start-up */
 #endif
 static const int LCD_W = 320, LCD_H = 240, LCD_BAND = WIDE_BAND;
-static const uint32_t LCD_MENU_MS = 40;     /* the canvas: a frame every 40 ms (25 fps) */
+static const uint32_t LCD_MENU_MS = 40;     /* the canvas: looked at every 40 ms (25 fps) */
 static bool lcd_up = false, lcd_again = false;
 static uint16_t lcd_pal[256];               /* RGB332 -> RGB565, byte-swapped as frame_buf */
+static alarm_pool_t *lcd_pool = nullptr;    /* the timer's own pool, lowest priority */
 static repeating_timer_t lcd_timer;
 static volatile int lcd_y = -1;             /* the next band to make (-1: no frame going) */
 static int lcd_next_y = -1;                 /* the band made and waiting for the DMA (-1: none) */
-static int lcd_buf = 0;                     /* wide_band[lcd_buf]: that band's buffer */
+static int lcd_buf = 0;                     /* lcd_bands[lcd_buf]: that band's buffer */
 static bool lcd_src_game = false;           /* the frame going: the game (else the canvas) */
+static int lcd_x = 0, lcd_w = LCD_W;        /* the frame going: its columns */
+static int lcd_game_w = -1;                 /* the game width the LCD's sides were cleared for (-1: not) */
 static volatile bool lcd_game_due = false;  /* Video::write: a finished game frame to send */
 static volatile bool lcd_menu = true;       /* the canvas is up */
 static volatile bool lcd_hold = false;      /* core 0's thread is using the panel */
-static uint32_t lcd_menu_at = 0;
+static volatile bool lcd_canvas_force = true;   /* send the canvas even if unchanged */
+static uint32_t lcd_menu_at = 0, lcd_canvas_sum = 0;
 static int lcd_band_w[2] = { -1, -1 };      /* the picture width each band buffer's black sides are for */
+static volatile uint32_t lcd_frames = 0, lcd_skipped = 0;
 /* The two band buffers (320 x 12 each, 15 KB): no static RAM - with no PSRAM
  * the heap is short when a game loads (Xevious's zip and scratch). In the
  * menus: the part of frame_buf past the canvas (the canvas takes its first
@@ -1374,7 +1493,6 @@ static int lcd_band_w[2] = { -1, -1 };      /* the picture width each band buffe
 static uint16_t *lcd_bands[2] = { nullptr, nullptr };
 static const size_t LCD_BAND_PX = (size_t)LCD_BAND * 320;
 static_assert(CANVAS_W * CANVAS_H / 2 + 2 * LCD_BAND * 320 <= GAME_W * GAME_H, "the LCD bands fit in frame_buf past the canvas");
-static volatile uint32_t lcd_frames = 0, lcd_skipped = 0;
 
 static void lcd_pal_332(void) {
   for (int i = 0; i < 256; i++) {
@@ -1384,6 +1502,14 @@ static void lcd_pal_332(void) {
   }
 }
 
+/* A sum of the canvas (to send it only when it changed): ~0.1 ms. */
+static uint32_t PICO_HOT_RAM(lcd_canvas_hash)(const uint8_t *c) {
+  const uint32_t *w = (const uint32_t *)c;
+  uint32_t h = 0;
+  for (int i = 0; i < CANVAS_W * CANVAS_H / 4; i++) h = (h << 1 | h >> 31) + w[i];
+  return h;
+}
+
 /* Band y0 (LCD_BAND rows) into buf: the canvas (RGB332, 320 wide = the LCD). */
 static void PICO_HOT_RAM(lcd_make_canvas)(uint16_t *buf, int y0, const uint8_t *c, int k) {
   const uint8_t *s = c + y0 * LCD_W;
@@ -1391,15 +1517,22 @@ static void PICO_HOT_RAM(lcd_make_canvas)(uint16_t *buf, int y0, const uint8_t *
   lcd_band_w[k] = -1;                       /* its sides are canvas now */
 }
 
-/* ... or the game: rows y0.. of the scaled picture, centred, black sides. */
+/* ... or the game: rows y0.. of the scaled picture - lcd_w wide (the picture
+ * only), or 320 with black sides (lcd_w = LCD_W, clearing them). */
 static void PICO_HOT_RAM(lcd_make_game)(uint16_t *buf, int y0, int k) {
-  const int w = wide_w, x = (LCD_W - w) / 2;
-  if (lcd_band_w[k] != w) {
-    for (int i = 0; i < LCD_BAND * LCD_W; i++) buf[i] = 0;
-    lcd_band_w[k] = w;
+  const int w = wide_w;
+  int x = 0;
+  if (lcd_w == LCD_W) {
+    x = (LCD_W - w) / 2;
+    if (lcd_band_w[k] != w) {
+      for (int i = 0; i < LCD_BAND * LCD_W; i++) buf[i] = 0;
+      lcd_band_w[k] = w;
+    }
+  } else {
+    lcd_band_w[k] = -1;                     /* (rows packed at w: no sides) */
   }
   for (int r = 0; r < LCD_BAND; r++)
-    wide_scale_rows(frame_buf, buf + r * LCD_W + x, y0 + r, y0 + r + 1);
+    wide_scale_rows(frame_buf, buf + r * lcd_w + x, y0 + r, y0 + r + 1);
 }
 
 static void PICO_HOT_RAM(lcd_make)(int k, int y0) {
@@ -1407,21 +1540,30 @@ static void PICO_HOT_RAM(lcd_make)(int k, int y0) {
   else              lcd_make_canvas(lcd_bands[k], y0, canvas8, k);
 }
 
-/* The timer (core 0, every 500 us). */
+/* The timer (core 0, every 500 us, the lowest priority). */
 static bool PICO_HOT_RAM(xl_lcd_tick)(repeating_timer_t *) {
   if (!lcd_up || !lcd_bands[0]) return true;
   const bool busy = tft.DMA_Enabled && tft.dmaBusy();
   if (lcd_y < 0) {                          /* no frame going: start one? */
     if (busy || lcd_hold) return true;
     if (lcd_game_due && hdmi_game) {
+      if (lcd_render_busy) return true;     /* (due once the render is done - it is, here) */
       lcd_game_due = false;
       lcd_src_game = true;
       const int mode = g_scale_mode, step = g_stretch & 6;   /* (even steps: 186 / 224 / 268 / 320) */
       if (mode != wide_built_mode || step != wide_built_step) wide_build(mode, step);
       wide_sp_row[0] = wide_sp_row[1] = -1;                  /* a new frame */
+      if (wide_w != lcd_game_w) { lcd_x = 0; lcd_w = LCD_W; lcd_game_w = wide_w; }   /* sides cleared once */
+      else                      { lcd_x = (LCD_W - wide_w) / 2; lcd_w = wide_w; }
     } else if (lcd_menu && canvas8 && millis() - lcd_menu_at >= LCD_MENU_MS) {
       lcd_menu_at = millis();
+      const uint32_t h = lcd_canvas_hash(canvas8);
+      if (h == lcd_canvas_sum && !lcd_canvas_force) return true;   /* unchanged */
+      lcd_canvas_sum = h;
+      lcd_canvas_force = false;
       lcd_src_game = false;
+      lcd_x = 0;
+      lcd_w = LCD_W;
     } else {
       return true;
     }
@@ -1435,26 +1577,32 @@ static bool PICO_HOT_RAM(xl_lcd_tick)(repeating_timer_t *) {
     tft.endWrite();
     lcd_y = -1;
     lcd_next_y = -1;
+    lcd_canvas_force = true;
+    lcd_game_w = -1;
     return true;
   }
-  if (lcd_next_y < 0 && lcd_y < LCD_H) {    /* nothing made yet: make the next band */
+  /* (no game band made while core 0 renders: frame_buf is changing, and the
+   * render must have the core - a band already made still goes out) */
+  const bool may_make = !(lcd_src_game && lcd_render_busy);
+  if (may_make && lcd_next_y < 0 && lcd_y < LCD_H) {   /* nothing made yet: make the next band */
     lcd_make(lcd_buf, lcd_y);
     lcd_next_y = lcd_y;
     lcd_y += LCD_BAND;
   }
   if (busy) return true;                    /* the band before is still going out */
   if (lcd_next_y >= 0) {
-    if (tft.DMA_Enabled) tft.pushImageDMA(0, lcd_next_y, LCD_W, LCD_BAND, lcd_bands[lcd_buf]);
-    else                 tft.pushImage(0, lcd_next_y, LCD_W, LCD_BAND, lcd_bands[lcd_buf]);
+    if (tft.DMA_Enabled) tft.pushImageDMA(lcd_x, lcd_next_y, lcd_w, LCD_BAND, lcd_bands[lcd_buf]);
+    else                 tft.pushImage(lcd_x, lcd_next_y, lcd_w, LCD_BAND, lcd_bands[lcd_buf]);
     lcd_buf ^= 1;
     lcd_next_y = -1;
-    if (lcd_y < LCD_H) {                    /* the one after, while that one goes out */
+    if (may_make && lcd_y < LCD_H) {        /* the one after, while that one goes out */
       lcd_make(lcd_buf, lcd_y);
       lcd_next_y = lcd_y;
       lcd_y += LCD_BAND;
     }
     return true;
   }
+  if (lcd_y < LCD_H) return true;           /* (waiting for the render to end) */
   tft.endWrite();                           /* all of it sent */
   lcd_y = -1;
   lcd_frames++;
@@ -1481,6 +1629,8 @@ static void lcd_init_panel(void) {
   tft.setSwapBytes(false);                  /* frame_buf / the bands are byte-swapped already */
   tft.fillScreen(TFT_BLACK);                /* the panel's RAM is random after power-up */
   lcd_band_w[0] = lcd_band_w[1] = -1;
+  lcd_game_w = -1;                          /* the sides black again: a full-width game frame first */
+  lcd_canvas_force = true;
 }
 
 /* Video::begin (core 0), after HDMI has started. */
@@ -1497,17 +1647,49 @@ static void xl_lcd_begin(void) {
   lcd_again = millis() >= XL_LCD_AGAIN_MS;  /* started after the USB-A start-up: once is enough */
   lcd_menu_at = millis() - LCD_MENU_MS;
   lcd_up = true;
-  const bool timer = add_repeating_timer_us(-500, xl_lcd_tick, nullptr, &lcd_timer);
+  /* The timer on an alarm pool of its own (a free hardware alarm), its
+   * interrupt at the lowest priority: below the HDMI line interrupt, the I2S
+   * DMA interrupt, the menu sound's timer (the default pool) and USB. */
+  lcd_pool = alarm_pool_create_with_unused_hardware_alarm(2);
+  bool timer = false;
+  if (lcd_pool) {
+    irq_set_priority(hardware_alarm_get_irq_num(alarm_pool_hardware_alarm_num(lcd_pool)),
+                     PICO_LOWEST_IRQ_PRIORITY);
+    timer = alarm_pool_add_repeating_timer_us(lcd_pool, -500, xl_lcd_tick, nullptr, &lcd_timer);
+  }
   Serial.printf("[video] LCD ST7789 on SPI1 at %lu Hz (clk_peri %lu Hz), DMA %s, timer %s, at %lu ms\n",
                 (unsigned long)spi_get_baudrate(spi1), (unsigned long)clock_get_hz(clk_peri),
                 dma ? "on" : "FAILED (blocking bands)", timer ? "on" : "FAILED",
                 (unsigned long)millis());
+  xl_dbg("[xl] %5lu ms  LCD at %lu Hz, DMA %s, timer %s (alarm %d)\n", (unsigned long)millis(),
+         (unsigned long)spi_get_baudrate(spi1), dma ? "on" : "FAILED", timer ? "on" : "FAILED",
+         lcd_pool ? (int)alarm_pool_hardware_alarm_num(lcd_pool) : -1);
 }
 
 /* Core 0's polls (pico_input.cpp: buttons_get, pico_input_poll): the second
- * LCD init once 1.2 s have gone by. */
+ * LCD init once 1.2 s have gone by; and in the menus the once-a-second numbers
+ * (in a game: fps_stats_tick). */
 extern "C" void video_xl_service(void) {
-  if (!lcd_up || lcd_again || millis() < XL_LCD_AGAIN_MS) return;
+  if (!lcd_up) return;
+  if (!hdmi_game) {
+    static uint32_t last = 0, last_fr = 0, last_lcd = 0;
+    const uint32_t now = millis();
+    if (now - last >= 1000) {
+      const uint32_t fr = hdmi.get_frame_count(), us = hdmi_irq_us;
+      hdmi_irq_us = 0;
+      hdmi_irq_lines = 0;
+      Serial.printf("[video] menu: HDMI %lu frames, line IRQ %.1f%%, LCD %lu frames, heap %d\n",
+                    (unsigned long)(fr - last_fr), us / 10000.0, (unsigned long)(lcd_frames - last_lcd),
+                    rp2040.getFreeHeap());
+      xl_dbg("[xl] %6lu ms  menu: HDMI %lu frames/s, line IRQ %lu us/s, LCD %lu frames, heap %d\n",
+             (unsigned long)now, (unsigned long)(fr - last_fr), (unsigned long)us,
+             (unsigned long)(lcd_frames - last_lcd), rp2040.getFreeHeap());
+      last = now;
+      last_fr = fr;
+      last_lcd = lcd_frames;
+    }
+  }
+  if (lcd_again || millis() < XL_LCD_AGAIN_MS) return;
   lcd_again = true;
   lcd_hold = true;
   lcd_wait_idle();
@@ -1516,6 +1698,20 @@ extern "C" void video_xl_service(void) {
   lcd_menu_at = millis() - LCD_MENU_MS;     /* the canvas again at once */
   lcd_hold = false;
   Serial.printf("[video] LCD init again at %lu ms\n", (unsigned long)millis());
+  xl_dbg("[xl] %5lu ms  LCD init again\n", (unsigned long)millis());
+}
+
+/* Before any reboot (pico_handoff.cpp): the LCD idle - no band going out, the
+ * SPI's FIFO empty, the last bit clocked - then 10 us. A reset in the middle
+ * of a byte leaves the CS-less panel misaligned by an unknown number of bits
+ * (the next image's start-up only completes the one it adds itself). */
+extern "C" void video_xl_quiesce(void) {
+  if (!lcd_up) return;
+  lcd_hold = true;
+  if (lcd_pool) cancel_repeating_timer(&lcd_timer);   /* (no new band from here) */
+  if (tft.DMA_Enabled) tft.dmaWait();
+  for (uint32_t t0 = time_us_32(); spi_is_busy(spi1) && time_us_32() - t0 < 2000; ) tight_loop_contents();
+  busy_wait_us_32(10);
 }
 
 /* hdmi_game_start (core 0's thread): the canvas is about to go - the LCD
@@ -1528,13 +1724,18 @@ static void xl_lcd_to_game(void) {
   lcd_bands[0] = b;
   lcd_bands[1] = b ? b + LCD_BAND_PX : nullptr;
   lcd_band_w[0] = lcd_band_w[1] = -1;
+  lcd_game_w = -1;
   if (!b) Serial.println("[video] LCD: no 15 KB for its band buffers - the game on HDMI only");
+  xl_dbg("[xl] %6lu ms  game start, LCD buffers %s, heap %d\n", (unsigned long)millis(),
+         b ? "on the heap" : "NONE (HDMI only)", rp2040.getFreeHeap());
 }
 
-/* Video::write, a finished game frame (core 0): every XL_LCD_FRAME_DIV-th to
- * the LCD, if the one before has gone out (else skipped). */
+/* Video::write, a finished game frame (core 0): the render is over; every
+ * XL_LCD_FRAME_DIV-th frame to the LCD, if the one before has gone out (else
+ * skipped). */
 static void xl_lcd_frame_done(void) {
   static uint32_t n = 0;
+  lcd_render_busy = false;
   if (++n % XL_LCD_FRAME_DIV) return;
   if (lcd_y < 0 && !lcd_game_due) lcd_game_due = true;
   else lcd_skipped++;

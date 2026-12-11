@@ -76,9 +76,10 @@ board_pins_t g_pins = {
  * Directions: the Joy-Con (ADC 44 X / 45 Y) and the port 1 DB9 stick (up 32,
  * down 33, left 37, right 28; fire 25). No PWM audio (I2S codec), no amp pin,
  * no backlight pin (always on). Port 1's RC pots (40 / 41) are not read.
- * (GPIO 32 is also where the adapter's debug UART goes: unused here.) */
+ * (GPIO 32 is also the debug UART's TX: -DXL_DEBUG_UART=1 builds don't read UP
+ * there, pico_board.h.) */
 board_pins_t g_pins = {
-    /* up down left right */ 32, 33, 37, 28,
+    /* up down left right */ XL_DEBUG_UART ? -1 : 32, 33, 37, 28,   /* (debug UART: 32 is its TX) */
     /* fire fire2 fire3 fire4 */ XL_EXP_PIN(0), XL_EXP_PIN(3), 25, -1,
     /* fireb fireb2 fireb3 */ XL_EXP_PIN(1), XL_EXP_PIN(2), -1,
     /* start coin menu    */ XL_EXP_PIN(4), XL_EXP_PIN(5), XL_EXP_PIN(6),

@@ -111,6 +111,8 @@ static void xl_expBegin(void) {
     xl_expSetup();
     Serial.printf("[xl] PCA9555 expander at 0x%02X: %s, inputs 0x%04X, USB-A 5 V on\n",
                   XL_EXP_ADDR, xl_present ? "found" : "NOT FOUND", xl_inputs);
+    xl_dbg("[xl] %5lu ms  expander %s, inputs %04x, USB-A 5 V on\n", (unsigned long)millis(),
+           xl_present ? "found" : "NOT FOUND", xl_inputs);
 }
 
 /* Core 0: refresh the cached inputs when INT# says something changed (and
@@ -120,7 +122,7 @@ static void xl_expPoll(void) {
     if (!xl_present) {
         if (millis() - xl_lastTry >= 1000) {
             xl_busStart();
-            if (xl_expSetup()) Serial.printf("[xl] PCA9555 found on a retry\n");
+            if (xl_expSetup()) { Serial.printf("[xl] PCA9555 found on a retry\n"); xl_dbg("[xl] expander found on a retry\n"); }
         }
         return;
     }

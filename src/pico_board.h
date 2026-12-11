@@ -38,6 +38,14 @@
 #  define XL_EXP_PIN_BASE 64
 #  define XL_EXP_PIN(bit) (XL_EXP_PIN_BASE + (bit))
 #  define XL_EXP_BIT_USB_5V 12      /* output, high = the USB-A ports' 5 V on */
+/* -DXL_DEBUG_UART=1: a log out of UART0 TX on GPIO 32 (DB9 port 1 pin 1 = its
+ * UP, not read then), 115200 8N1, for a USB-serial adapter - it sees every
+ * boot, even one where USB CDC never comes up (as the adapter's and
+ * Pico2Atari8's). xl_dbg() (video.cpp): a line there; nothing otherwise. */
+#  ifndef XL_DEBUG_UART
+#    define XL_DEBUG_UART 0
+#  endif
+#  define XL_DBG_TX_PIN 32
 #endif
 #if defined(PICO_HOSTED) || defined(PICO_STANDALONE)
 #  define PICO_BOARD_TABLE 1
@@ -123,6 +131,15 @@ const char *board_pins_warning(void);
  * XIP in the boot ROM's slow mode on the RP2350). Interrupts off, the other
  * core parked, as around flash_range_erase / _program. */
 void pico_flash_erase_program(uint32_t ofs, const uint8_t *data, size_t len);
+#endif
+#ifdef PICO_DUO_XL
+/* video.cpp: a line on the debug UART (XL_DEBUG_UART builds; else nothing),
+ * the UART's start (pico_input_init, first thing), and the LCD left idle
+ * before a reboot (pico_handoff.cpp: a reset in mid-byte misaligns the
+ * CS-less panel). */
+void xl_dbg(const char *fmt, ...);
+void xl_dbg_begin(void);
+void video_xl_quiesce(void);
 #endif
 #ifdef PICO_USB_HOST
 /* After a flash write (pico_input.cpp): power-cycle the USB ports. */

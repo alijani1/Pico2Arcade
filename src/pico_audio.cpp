@@ -18,6 +18,7 @@
 #endif
 #include "pico_audio.h"
 #include "pico_board.h"
+#include <stdarg.h>
 
 #ifdef PICO_FRUITJAM
 /* ---- I2S + TLV320DAC3100 (Adafruit Fruit Jam) ----------------------------
@@ -463,6 +464,20 @@ extern "C" void pico_audio_key(int c) {
     Serial.printf("[audio] volume %d %%%c", g_volume_pct, 10);
 }
 
+/* A report line to Serial, and on the Duo XL to its debug UART too (xl_dbg,
+ * video.cpp: a no-op unless XL_DEBUG_UART). */
+static void report_line(const char *fmt, ...) {
+    char line[200];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    Serial.print(line);
+#ifdef PICO_DUO_XL
+    xl_dbg("%s", line);
+#endif
+}
+
 /* Every 5 s from main.cpp: what the ring went through since the last one. */
 extern "C" void pico_audio_report(void) {
     int minq = g_min_queued;
@@ -474,7 +489,7 @@ extern "C" void pico_audio_report(void) {
     if (g_hdmi) {
         static uint32_t last_gaps = 0;
         uint32_t gaps = a8_display_hdmi_audio_gaps();
-        Serial.printf("[audio] HDMI 48000 Hz, ring low %d of %d samples, %lu stretched, "
+        report_line("[audio] HDMI 48000 Hz, ring low %d of %d samples, %lu stretched, "
                       "%lu gaps (silence packets), volume %d %%%s%c",
                       minq > HDMI_RING ? -1 : minq, HDMI_RING, (unsigned long)str,
                       (unsigned long)(gaps - last_gaps), g_volume_pct, g_amp_on ? "" : " (muted)", 10);
@@ -482,7 +497,7 @@ extern "C" void pico_audio_report(void) {
         return;
     }
 #endif
-    Serial.printf("[audio] %d Hz, ring low %d of %d samples, %lu stretched, %lu under-runs, "
+    report_line("[audio] %d Hz, ring low %d of %d samples, %lu stretched, %lu under-runs, "
                   "volume %d %%, %s%s\n",
                   g_sample_rate, minq > RING_SAMPLES ? -1 : minq, RING_SAMPLES,
                   (unsigned long)str, (unsigned long)under, g_volume_pct,
