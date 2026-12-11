@@ -12,13 +12,13 @@
 
 #include <stdint.h>
 #include <stdlib.h>
-#ifdef PICO_FRUITJAM
+#if defined(PICO_FRUITJAM) && !defined(PICO_DUO_XL)   /* (the Duo XL has no PSRAM) */
 #include <Arduino.h>     /* pcalloc (PSRAM) */
 #endif
 
 class RomScratch {
 public:
-#ifdef PICO_FRUITJAM
+#if defined(PICO_FRUITJAM) && !defined(PICO_DUO_XL)
     /* Fruit Jam: in PSRAM (8 MB) - the SRAM heap is short with HDMI sound */
     explicit RomScratch(size_t n) : p_((uint8_t *)pcalloc(n, 1)) { if (!p_) p_ = (uint8_t *)calloc(n, 1); }
 #else

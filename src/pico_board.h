@@ -25,8 +25,19 @@
 /* Chain-booted by an iCode host firmware (GameAdapterRGBPico include/arcade.hpp):
  * the host passes volume/orientation and the ROM drive location, and gets
  * them back on exit. */
-#if defined(PICO_QUAD) || defined(PICO_5200) || (defined(PICO_DUO) && !defined(PICO_STANDALONE))
+#if defined(PICO_QUAD) || defined(PICO_5200) || (defined(PICO_DUO) && !defined(PICO_STANDALONE)) \
+    || defined(PICO_DUO_XL)
 #  define PICO_HOSTED 1
+#endif
+/* Duo Ultimate XL PCB (PICO_DUO_XL, with PICO_FRUITJAM's HDMI / codec / USB
+ * host code): its device buttons, Joy-Con click and side buttons are on a
+ * PCA9555 I/O expander (src/xl_expander.h); in the pin table they are virtual
+ * pins XL_EXP_PIN(bit) = 64 + bit, as in GameAdapterRGBPico's
+ * data/duoxlpcb.json. pico_input.cpp reads them from the expander's cache. */
+#ifdef PICO_DUO_XL
+#  define XL_EXP_PIN_BASE 64
+#  define XL_EXP_PIN(bit) (XL_EXP_PIN_BASE + (bit))
+#  define XL_EXP_BIT_USB_5V 12      /* output, high = the USB-A ports' 5 V on */
 #endif
 #if defined(PICO_HOSTED) || defined(PICO_STANDALONE)
 #  define PICO_BOARD_TABLE 1

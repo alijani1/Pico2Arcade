@@ -51,6 +51,16 @@ extern "C" volatile int g_landscape_mode;
 static int is_landscape_locked = 0;
 static int push_x_off = 0;
 #endif
+#ifdef PICO_DUO_XL
+/* Duo XL PCB: the LCD, landscape 320 x 240, next to HDMI - the game scaled for
+ * it with the Quad / Duo 5200's landscape scaler (LANDSCAPE_WIDE below:
+ * wide_build / wide_scale_rows), sent from a timer (the PICO_DUO_XL block
+ * further down). */
+static const int LANDSCAPE_H = 240;
+#  define LANDSCAPE_WIDE 1
+static void xl_lcd_to_game(void);                      /* hdmi_game_start: the canvas goes */
+extern "C" bool pico_input_xl_held(int bit);           /* pico_input.cpp: an expander button down */
+#endif
 
 static int cur_row = 0;
 
@@ -711,7 +721,12 @@ static void hdmi_begin(void) {
     /* Button 3 (GPIO 5, low when pressed; an input with pull-up by now)
      * held at power-on: the default mode, for a display that doesn't take
      * the saved one (as Pico2Atari8; button 1 is BOOT). */
+#ifdef PICO_DUO_XL
+    /* (the Duo XL: Red, the expander's bit 0 - GPIO 5 is its SD card's) */
+    if (pico_input_xl_held(0) && g_hdmi_mode >= 0 && g_hdmi_mode != video_hdmi_mode_default()) {
+#else
     if (digitalRead(5) == LOW && g_hdmi_mode >= 0 && g_hdmi_mode != video_hdmi_mode_default()) {
+#endif
       Serial.println("[video] button 3 held: the default screen mode");
       g_hdmi_mode = -1;
       pico_config_save_hdmi_mode(-1);
@@ -736,6 +751,9 @@ static void hdmi_begin(void) {
 static uint32_t ov_until = 0;                           /* the overlay box: Scale / Width shown alone until */
 
 static void hdmi_game_start(void) {
+#ifdef PICO_DUO_XL
+  xl_lcd_to_game();                                   /* the LCD lets go of the canvas first */
+#endif
   canvas8 = nullptr;
   __dmb();
   const uint32_t f0 = hdmi.get_frame_count();
@@ -1034,7 +1052,7 @@ static void downscale_tiny(const uint16_t *src, uint16_t *dst) {
 }
 #endif
 
-#ifdef PICO_GALAGINO_LANDSCAPE
+#if defined(PICO_GALAGINO_LANDSCAPE) || defined(PICO_DUO_XL)   /* (Duo XL: its LCD's scaler) */
 /* 6:5 vertical downscale — 6 source rows → 5 destination rows.
  *
  * Two modes selected by PICO_GALAGINO_LANDSCAPE_NEAREST:
@@ -1119,7 +1137,9 @@ static inline uint32_t mix16(uint32_t a, uint32_t b, uint32_t wa, uint32_t wb) {
 /* Landscape scale, picked in the menu (Scale row), default Smooth, and the
  * landscape Width (Width row / MENU tap in a game). Both ride in the handoff
  * flags (pico_config.cpp). */
+#ifndef PICO_HDMI   /* (Duo XL: HDMI's, above - one Scale / Width for both outputs) */
 extern "C" { volatile int g_scale_mode = SCALE_SMOOTH; volatile int g_stretch = 0; }
+#endif
 extern "C" void pico_config_save_stretch(int idx);
 
 /* Width steps: 186 = the true shape (6:5 both ways); 224 = one screen column
@@ -1130,7 +1150,11 @@ extern "C" void pico_config_save_stretch(int idx);
 static const int WIDE_STEPS = 8;
 static const int WIDE_WIDTHS[WIDE_STEPS] = { 186, 186, 224, 224, 268, 268, 320, 320 };
 static const int WIDE_MAXW = 320;
+#ifdef PICO_DUO_XL
+static const int WIDE_BAND = 12;                             /* (Duo XL: 20 bands of 320 x 12, 15 KB - no PSRAM) */
+#else
 static const int WIDE_BAND = LANDSCAPE_H / 6;                /* 40 rows per DMA band */
+#endif
 
 /* Separable 2-tap filter: output i = w0 x source[a] + w1 x source[a+1], in
  * 16ths. Output i covers source [i*num/den, (i+1)*num/den) (num/den = source
@@ -1147,7 +1171,9 @@ struct Tap { uint16_t a; uint8_t w0, w1; };
 static Tap wide_cols[WIDE_MAXW], wide_rows[LANDSCAPE_H];
 static int wide_w = 186, wide_built_mode = -1, wide_built_step = -1;
 static bool wide_cols_identity = false;                     /* 224: column i = source i */
+#ifndef PICO_DUO_XL   /* (Duo XL: lcd_bands, no static RAM) */
 static uint16_t wide_band[2][WIDE_BAND * WIDE_MAXW];         /* DMA double buffer */
+#endif
 
 static void build_taps(Tap *t, int n, int num, int den, int ofs, int src_len, int mode) {
   for (int i = 0; i < n; i++) {
@@ -1177,7 +1203,7 @@ static void wide_build(int mode, int step) {
 /* Source rows spread once each: a two-row cache (rows come in rising order). */
 static uint32_t wide_sp[2][GAME_W];
 static int wide_sp_row[2] = { -1, -1 };
-static const uint32_t *spread_row(const uint16_t *src, int r, int keep) {
+static const uint32_t *PICO_HOT_RAM(spread_row)(const uint16_t *src, int r, int keep) {
   if (wide_sp_row[0] == r) return wide_sp[0];
   if (wide_sp_row[1] == r) return wide_sp[1];
   int k = (wide_sp_row[0] == keep) ? 1 : (wide_sp_row[1] == keep) ? 0
@@ -1188,7 +1214,7 @@ static const uint32_t *spread_row(const uint16_t *src, int r, int keep) {
   return wide_sp[k];
 }
 
-static void wide_scale_rows(const uint16_t *src, uint16_t *dst, int oy0, int oy1) {
+static void PICO_HOT_RAM(wide_scale_rows)(const uint16_t *src, uint16_t *dst, int oy0, int oy1) {
   static uint32_t vrow[GAME_W];
   for (int oy = oy0; oy < oy1; oy++) {
     const Tap ty = wide_rows[oy];
@@ -1245,7 +1271,275 @@ static void downscale_288_to_240(const uint16_t *src, uint16_t *dst) {
 #endif  /* !LANDSCAPE_WIDE */
 
 #pragma GCC pop_options
-#endif  /* PICO_GALAGINO_LANDSCAPE */
+#endif  /* PICO_GALAGINO_LANDSCAPE || PICO_DUO_XL */
+
+#ifdef PICO_DUO_XL
+/* ---- the Duo Ultimate XL PCB's LCD, beside HDMI ---------------------------
+ * The board has the Fruit Jam's HDMI and a 240x320 ST7789V on SPI1, and shows
+ * both: the menus' canvas and the game picture on the LCD as on HDMI
+ * (GameAdapterRGBPico mirrors its canvas the same way).
+ *
+ * Timing: the HDMI line interrupt (dvhstx's DMA_IRQ_2, core 0, the highest
+ * priority, from RAM) must never wait, so nothing here runs at its level or
+ * blocks it. The LCD is fed from a 500 us repeating timer on core 0 (a lower
+ * priority: the line interrupt preempts it) in 12-row bands of 320 pixels
+ * through TFT_eSPI's DMA: each tick, if the band before has gone out, the
+ * next one (made at the tick before, into the other of two band buffers) is
+ * started and the one after it made meanwhile. A whole frame takes ~12 ms;
+ * the CPU's part is only the making (the canvas: a palette lookup; the game:
+ * the landscape scaler, ~0.3 ms a band at 320 wide).
+ *   - The menus (game list, Loading, errors, ROM drive mode): the 320 x 240
+ *     RGB332 canvas, the LCD's own size, every 40 ms - any screen, even one
+ *     that never polls the buttons (a long load).
+ *   - In a game: each 2nd finished frame (Video::write's last strip,
+ *     XL_LCD_FRAME_DIV, 30 fps) is sent from frame_buf, scaled to 240 rows with
+ *     the Quad / Duo 5200's Scale (Smooth / Sharp / Drop) and Width (186, 224,
+ *     268, 320: the Width row's step / 2 - the odd "zoomed out" HDMI steps are
+ *     the same width here), black at the sides. It starts within 0.5 ms of the
+ *     render and stays ahead of the next one (which starts at the next HDMI
+ *     vertical blank and takes ~5 ms), so no tear.
+ * The panel: CS tied to GND, so SPI1 stays in mode 3 from power-on (SCK held
+ * high by a constructor, SPI1 set to mode 3 before its pins are attached,
+ * tft_espi_keep_spi_mode.py for every write); no reset pin (tft.init() sends a
+ * software reset); a second init at 1.2 s (the USB-A ports' start-up dip can
+ * reset the panel during the first, GameAdapterRGBPico main.cpp); the
+ * backlight is always on. SPI at 120 MHz = clk_peri 240 / 2.
+ * TODO: the overlay box (Show FPS, Scale / Width) is on HDMI only.
+ * TODO: Portrait (the panel turned) is not offered: one landscape picture. */
+#include "hardware/structs/qmi.h"
+#include "hardware/structs/ioqspi.h"
+#include "hardware/sync.h"
+#include "pico/time.h"
+
+/* Flash (QMI) clock: the HDMI driver's clock setup (dvhstx's preinit, a
+ * constructor at priority 101) sets clk_sys / 2 = 120 MHz - the flash chip's
+ * limit: on the rev-1 board both cores crashed at random every few minutes
+ * (GameAdapterRGBPico, bring-up 2026-12-11). XL_QMI_CLKDIV 3 = 80 MHz, set
+ * right after it, while only core 0 runs (from the adapter's xlSetFlashClock).
+ * Flash writes keep it: pico_flash_erase_program (pico_config.cpp) puts back
+ * the timing it found. */
+#ifndef XL_QMI_CLKDIV
+#define XL_QMI_CLKDIV 3
+#endif
+static void __no_inline_not_in_flash_func(xl_set_flash_clock)(void) {
+  uint32_t irq = save_and_disable_interrupts();
+  /* the flash deselected first (as dvhstx's set_qmi_timing does) */
+  while ((ioqspi_hw->io[1].status & IO_QSPI_GPIO_QSPI_SS_STATUS_OUTTOPAD_BITS) !=
+         IO_QSPI_GPIO_QSPI_SS_STATUS_OUTTOPAD_BITS) {}
+  qmi_hw->m[0].timing = (qmi_hw->m[0].timing & ~QMI_M0_TIMING_CLKDIV_BITS) |
+                        ((uint32_t)XL_QMI_CLKDIV << QMI_M0_TIMING_CLKDIV_LSB);
+  (void)*(volatile uint32_t *)0x14000000;   /* a read through XIP applies it */
+  restore_interrupts(irq);
+}
+__attribute__((constructor(110))) static void xl_flash_clock_init(void) { xl_set_flash_clock(); }
+
+/* The LCD clock driven high from the very start (before anything switches
+ * power or noise around): left floating until the LCD starts, a spike counted
+ * as a clock edge for the CS-less panel - white screen (the adapter's
+ * xlHoldLcdClock). From here on SCK is never floating nor low outside a write. */
+__attribute__((constructor)) static void xl_hold_lcd_clock(void) {
+  gpio_init(TFT_SCLK);
+  gpio_put(TFT_SCLK, 1);
+  gpio_set_dir(TFT_SCLK, GPIO_OUT);
+}
+
+extern SPIClassRP2040 spi;                  /* TFT_eSPI's SPI1 object (TFT_eSPI_RP2040.c) */
+#ifndef XL_TFT_ROTATION
+#define XL_TFT_ROTATION 1                   /* landscape, as the adapter's */
+#endif
+#ifndef XL_LCD_FRAME_DIV
+#define XL_LCD_FRAME_DIV 2                  /* a game frame to the LCD every 2nd HDMI frame */
+#endif
+#ifndef XL_LCD_AGAIN_MS
+#define XL_LCD_AGAIN_MS 1200                /* the second LCD init, after the USB-A start-up */
+#endif
+static const int LCD_W = 320, LCD_H = 240, LCD_BAND = WIDE_BAND;
+static const uint32_t LCD_MENU_MS = 40;     /* the canvas: a frame every 40 ms (25 fps) */
+static bool lcd_up = false, lcd_again = false;
+static uint16_t lcd_pal[256];               /* RGB332 -> RGB565, byte-swapped as frame_buf */
+static repeating_timer_t lcd_timer;
+static volatile int lcd_y = -1;             /* the next band to make (-1: no frame going) */
+static int lcd_next_y = -1;                 /* the band made and waiting for the DMA (-1: none) */
+static int lcd_buf = 0;                     /* wide_band[lcd_buf]: that band's buffer */
+static bool lcd_src_game = false;           /* the frame going: the game (else the canvas) */
+static volatile bool lcd_game_due = false;  /* Video::write: a finished game frame to send */
+static volatile bool lcd_menu = true;       /* the canvas is up */
+static volatile bool lcd_hold = false;      /* core 0's thread is using the panel */
+static uint32_t lcd_menu_at = 0;
+static int lcd_band_w[2] = { -1, -1 };      /* the picture width each band buffer's black sides are for */
+/* The two band buffers (320 x 12 each, 15 KB): no static RAM - with no PSRAM
+ * the heap is short when a game loads (Xevious's zip and scratch). In the
+ * menus: the part of frame_buf past the canvas (the canvas takes its first
+ * 75 KB of 126); at game start (after the load): the heap. */
+static uint16_t *lcd_bands[2] = { nullptr, nullptr };
+static const size_t LCD_BAND_PX = (size_t)LCD_BAND * 320;
+static_assert(CANVAS_W * CANVAS_H / 2 + 2 * LCD_BAND * 320 <= GAME_W * GAME_H, "the LCD bands fit in frame_buf past the canvas");
+static volatile uint32_t lcd_frames = 0, lcd_skipped = 0;
+
+static void lcd_pal_332(void) {
+  for (int i = 0; i < 256; i++) {
+    uint32_t r = (i >> 5) & 7, g = (i >> 2) & 7, b = i & 3;
+    uint32_t c = ((r * 31 / 7) << 11) | ((g * 63 / 7) << 5) | (b * 31 / 3);
+    lcd_pal[i] = __builtin_bswap16((uint16_t)c);
+  }
+}
+
+/* Band y0 (LCD_BAND rows) into buf: the canvas (RGB332, 320 wide = the LCD). */
+static void PICO_HOT_RAM(lcd_make_canvas)(uint16_t *buf, int y0, const uint8_t *c, int k) {
+  const uint8_t *s = c + y0 * LCD_W;
+  for (int i = 0; i < LCD_BAND * LCD_W; i++) buf[i] = lcd_pal[s[i]];
+  lcd_band_w[k] = -1;                       /* its sides are canvas now */
+}
+
+/* ... or the game: rows y0.. of the scaled picture, centred, black sides. */
+static void PICO_HOT_RAM(lcd_make_game)(uint16_t *buf, int y0, int k) {
+  const int w = wide_w, x = (LCD_W - w) / 2;
+  if (lcd_band_w[k] != w) {
+    for (int i = 0; i < LCD_BAND * LCD_W; i++) buf[i] = 0;
+    lcd_band_w[k] = w;
+  }
+  for (int r = 0; r < LCD_BAND; r++)
+    wide_scale_rows(frame_buf, buf + r * LCD_W + x, y0 + r, y0 + r + 1);
+}
+
+static void PICO_HOT_RAM(lcd_make)(int k, int y0) {
+  if (lcd_src_game) lcd_make_game(lcd_bands[k], y0, k);
+  else              lcd_make_canvas(lcd_bands[k], y0, canvas8, k);
+}
+
+/* The timer (core 0, every 500 us). */
+static bool PICO_HOT_RAM(xl_lcd_tick)(repeating_timer_t *) {
+  if (!lcd_up || !lcd_bands[0]) return true;
+  const bool busy = tft.DMA_Enabled && tft.dmaBusy();
+  if (lcd_y < 0) {                          /* no frame going: start one? */
+    if (busy || lcd_hold) return true;
+    if (lcd_game_due && hdmi_game) {
+      lcd_game_due = false;
+      lcd_src_game = true;
+      const int mode = g_scale_mode, step = g_stretch & 6;   /* (even steps: 186 / 224 / 268 / 320) */
+      if (mode != wide_built_mode || step != wide_built_step) wide_build(mode, step);
+      wide_sp_row[0] = wide_sp_row[1] = -1;                  /* a new frame */
+    } else if (lcd_menu && canvas8 && millis() - lcd_menu_at >= LCD_MENU_MS) {
+      lcd_menu_at = millis();
+      lcd_src_game = false;
+    } else {
+      return true;
+    }
+    tft.startWrite();
+    lcd_y = 0;
+    lcd_next_y = -1;
+  }
+  /* the source went (game start / a thread wants the panel): drop the frame */
+  if (lcd_hold || (lcd_src_game ? !hdmi_game : (!lcd_menu || !canvas8))) {
+    if (busy) return true;
+    tft.endWrite();
+    lcd_y = -1;
+    lcd_next_y = -1;
+    return true;
+  }
+  if (lcd_next_y < 0 && lcd_y < LCD_H) {    /* nothing made yet: make the next band */
+    lcd_make(lcd_buf, lcd_y);
+    lcd_next_y = lcd_y;
+    lcd_y += LCD_BAND;
+  }
+  if (busy) return true;                    /* the band before is still going out */
+  if (lcd_next_y >= 0) {
+    if (tft.DMA_Enabled) tft.pushImageDMA(0, lcd_next_y, LCD_W, LCD_BAND, lcd_bands[lcd_buf]);
+    else                 tft.pushImage(0, lcd_next_y, LCD_W, LCD_BAND, lcd_bands[lcd_buf]);
+    lcd_buf ^= 1;
+    lcd_next_y = -1;
+    if (lcd_y < LCD_H) {                    /* the one after, while that one goes out */
+      lcd_make(lcd_buf, lcd_y);
+      lcd_next_y = lcd_y;
+      lcd_y += LCD_BAND;
+    }
+    return true;
+  }
+  tft.endWrite();                           /* all of it sent */
+  lcd_y = -1;
+  lcd_frames++;
+  return true;
+}
+
+/* Core 0's thread: wait until the timer has let go of the panel (lcd_hold or
+ * the source gone makes it drop its frame at the next tick). */
+static void lcd_wait_idle(void) {
+  for (uint32_t t0 = millis(); lcd_y >= 0 && millis() - t0 < 100; ) tight_loop_contents();
+}
+
+/* tft.init(), the adapter's way (its xlLcdStart): SCK is already an output,
+ * high (xl_hold_lcd_clock) - no gpio_init, which would let it drop for a
+ * moment (a stray edge); SPI1 set to mode 3 at the LCD's speed before
+ * tft.init()'s spi.begin() attaches the pins. */
+static void lcd_init_panel(void) {
+  gpio_put(TFT_SCLK, 1);
+  gpio_set_dir(TFT_SCLK, GPIO_OUT);
+  spi.beginTransaction(SPISettings(SPI_FREQUENCY, MSBFIRST, TFT_SPI_MODE));
+  spi.endTransaction();
+  tft.init();
+  tft.setRotation(XL_TFT_ROTATION);
+  tft.setSwapBytes(false);                  /* frame_buf / the bands are byte-swapped already */
+  tft.fillScreen(TFT_BLACK);                /* the panel's RAM is random after power-up */
+  lcd_band_w[0] = lcd_band_w[1] = -1;
+}
+
+/* Video::begin (core 0), after HDMI has started. */
+static void xl_lcd_begin(void) {
+  /* clk_peri = clk_sys (240 MHz since the HDMI driver's preinit, which left
+   * clk_peri at PLL_USB / 4 = 120): SPI 120 MHz = clk_peri / 2 */
+  const uint32_t sys_hz = clock_get_hz(clk_sys);
+  clock_configure(clk_peri, 0, CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLK_SYS, sys_hz, sys_hz);
+  lcd_init_panel();
+  const bool dma = tft.initDMA();
+  lcd_pal_332();
+  lcd_bands[0] = frame_buf + CANVAS_W * CANVAS_H / 2;    /* past the canvas (RGB332: 2 pixels a frame_buf word) */
+  lcd_bands[1] = lcd_bands[0] + LCD_BAND_PX;
+  lcd_again = millis() >= XL_LCD_AGAIN_MS;  /* started after the USB-A start-up: once is enough */
+  lcd_menu_at = millis() - LCD_MENU_MS;
+  lcd_up = true;
+  const bool timer = add_repeating_timer_us(-500, xl_lcd_tick, nullptr, &lcd_timer);
+  Serial.printf("[video] LCD ST7789 on SPI1 at %lu Hz (clk_peri %lu Hz), DMA %s, timer %s, at %lu ms\n",
+                (unsigned long)spi_get_baudrate(spi1), (unsigned long)clock_get_hz(clk_peri),
+                dma ? "on" : "FAILED (blocking bands)", timer ? "on" : "FAILED",
+                (unsigned long)millis());
+}
+
+/* Core 0's polls (pico_input.cpp: buttons_get, pico_input_poll): the second
+ * LCD init once 1.2 s have gone by. */
+extern "C" void video_xl_service(void) {
+  if (!lcd_up || lcd_again || millis() < XL_LCD_AGAIN_MS) return;
+  lcd_again = true;
+  lcd_hold = true;
+  lcd_wait_idle();
+  if (tft.DMA_Enabled) tft.dmaWait();
+  lcd_init_panel();
+  lcd_menu_at = millis() - LCD_MENU_MS;     /* the canvas again at once */
+  lcd_hold = false;
+  Serial.printf("[video] LCD init again at %lu ms\n", (unsigned long)millis());
+}
+
+/* hdmi_game_start (core 0's thread): the canvas is about to go - the LCD
+ * keeps its last menu picture until the first game frame. */
+static void xl_lcd_to_game(void) {
+  lcd_menu = false;
+  lcd_wait_idle();
+  /* the band buffers leave frame_buf (the game's now): the heap, freed by the load */
+  uint16_t *b = (uint16_t *)malloc(2 * LCD_BAND_PX * sizeof(uint16_t));
+  lcd_bands[0] = b;
+  lcd_bands[1] = b ? b + LCD_BAND_PX : nullptr;
+  lcd_band_w[0] = lcd_band_w[1] = -1;
+  if (!b) Serial.println("[video] LCD: no 15 KB for its band buffers - the game on HDMI only");
+}
+
+/* Video::write, a finished game frame (core 0): every XL_LCD_FRAME_DIV-th to
+ * the LCD, if the one before has gone out (else skipped). */
+static void xl_lcd_frame_done(void) {
+  static uint32_t n = 0;
+  if (++n % XL_LCD_FRAME_DIV) return;
+  if (lcd_y < 0 && !lcd_game_due) lcd_game_due = true;
+  else lcd_skipped++;
+}
+#endif  /* PICO_DUO_XL */
 
 Video::Video() {}
 
@@ -1261,6 +1555,9 @@ TFT_eSPI &video_tft(void) { return tft; }
  * pins (Fruit Jam button 3, the ESP32's UART) are never touched. */
 void Video::begin(void) {
   hdmi_begin();
+#ifdef PICO_DUO_XL
+  xl_lcd_begin();     /* the LCD too (after HDMI: its DMA channels are claimed first) */
+#endif
   cur_row = 0;
 }
 #else
@@ -1343,7 +1640,7 @@ static void push_banded(int x, int y, int w, int h, uint16_t *buf) {
   }
 }
 
-#ifdef LANDSCAPE_WIDE
+#if defined(LANDSCAPE_WIDE) && !defined(PICO_DUO_XL)   /* (Duo XL: xl_lcd_tick) */
 /* Landscape: scale a band (40 rows) into one of two band buffers, start its
  * DMA push, and scale the next band into the other while it goes out — the
  * push no longer adds to the scaling time (pushImageDMA waits for the band
@@ -1395,6 +1692,9 @@ void Video::write(uint16_t *colors, uint32_t len) {
   if (cur_row >= GAME_H) {
 #if defined(PICO_HDMI)
     /* nothing to push: the HDMI lines are read from frame_buf as they go out */
+#ifdef PICO_DUO_XL
+    xl_lcd_frame_done();                              /* the LCD: from the timer, every 2nd frame */
+#endif
 #elif defined(PICO_TINY_SCREEN)
     if (is_landscape_locked && g_stretch != tiny_stretch) {   /* Width changed (menu / MENU tap) */
       tiny_stretch = g_stretch;
@@ -1547,6 +1847,13 @@ void Video::fps_stats_tick(void) {
                   (unsigned long)(g_hdmi_render_n ? g_hdmi_render_us / g_hdmi_render_n : 0));
     g_hdmi_render_us = g_hdmi_render_n = 0;
     last_hdmi_frames = fr;
+#ifdef PICO_DUO_XL
+    static uint32_t last_lcd = 0, last_skip = 0;
+    Serial.printf("[video] LCD %lu frames, %lu skipped (the one before still going out)\n",
+                  (unsigned long)(lcd_frames - last_lcd), (unsigned long)(lcd_skipped - last_skip));
+    last_lcd = lcd_frames;
+    last_skip = lcd_skipped;
+#endif
   }
 #endif
 #ifdef PICO_HDMI

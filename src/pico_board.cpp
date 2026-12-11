@@ -3,6 +3,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include "pico_board.h"
+#ifdef PICO_DUO_XL
+#include "hardware/gpio.h"   /* the DB9 pin 7 / 8 lines (board_pins_load) */
+#endif
 
 #ifdef PICO_BOARD_TABLE
 #include "pico_romfs.h"
@@ -62,6 +65,28 @@ board_pins_t g_pins = {
     /* joy_click          */ -1,
     /* audio amp          */ 37, 0,
     /* backlight          */ 5,
+    /* stick_x stick_y    */ -1, -1,
+};
+#elif defined(PICO_DUO_XL)
+/* Duo Ultimate XL PCB (GameAdapterRGBPico data/duoxlpcb.json), hosted: the
+ * Duo's mapping. Device buttons on the PCA9555 expander (pico_board.h
+ * XL_EXP_PIN, bits 0-9): A = Red (0) or Yellow (3), B = Green (1) or Blue (2),
+ * Black (4) = START, White (5) = COIN, Menu (6); the Joy-Con click (7) fires;
+ * the left / right side buttons (8 / 9) step the game list up / down.
+ * Directions: the Joy-Con (ADC 44 X / 45 Y) and the port 1 DB9 stick (up 32,
+ * down 33, left 37, right 28; fire 25). No PWM audio (I2S codec), no amp pin,
+ * no backlight pin (always on). Port 1's RC pots (40 / 41) are not read.
+ * (GPIO 32 is also where the adapter's debug UART goes: unused here.) */
+board_pins_t g_pins = {
+    /* up down left right */ 32, 33, 37, 28,
+    /* fire fire2 fire3 fire4 */ XL_EXP_PIN(0), XL_EXP_PIN(3), 25, -1,
+    /* fireb fireb2 fireb3 */ XL_EXP_PIN(1), XL_EXP_PIN(2), -1,
+    /* start coin menu    */ XL_EXP_PIN(4), XL_EXP_PIN(5), XL_EXP_PIN(6),
+    /* nav_up nav_down    */ XL_EXP_PIN(8), XL_EXP_PIN(9),
+    /* joy_x joy_y        */ 44, 45,
+    /* joy_click          */ XL_EXP_PIN(7),
+    /* audio amp          */ -1, -1,
+    /* backlight          */ -1,
     /* stick_x stick_y    */ -1, -1,
 };
 #elif defined(PICO_FRUITJAM)
@@ -229,6 +254,29 @@ extern "C" void board_pins_load(void) {
     pinMode(11, OUTPUT); digitalWrite(11, LOW);    /* then the +5V P-FETs on */
     pinMode(31, OUTPUT); digitalWrite(31, LOW);    /* pin 8 +5V channel open first */
     pinMode(30, OUTPUT); digitalWrite(30, HIGH);   /* then the ground channel closed */
+#endif
+#ifdef PICO_DUO_XL
+    /* The XL PCB's DB9 pin 7 / 8 lines in Atari mode, the same as the Duo
+     * above, but its MOSFET drivers (GameAdapterRGBPico include/pin78.hpp,
+     * docs/DUO_XL_SCHEMATIC.md 4g-1): GPIO 11 LOW = pin 7 +5V, 29 HIGH = pin 7
+     * GND, 30 HIGH = pin 8 GND, and 31 active LOW (LOW = pin 8 +5V). No
+     * pinMode() (its gpio_init() clears the latch, and a LOW on 31 is +5V on
+     * pin 8): each latch is set before the pin becomes an output, 12 mA (29 /
+     * 30 drive the N-FET gates). Switches off first, then 2 us, then on
+     * (break-before-make). */
+    {
+        static const uint8_t pins[4] = { 29, 31, 11, 30 };   /* offs first, then ons */
+        static const bool lvl[4] = { false, true, false, true };
+        for (int i = 0; i < 4; i++) {
+            const uint p = pins[i];
+            if (i == 2) delayMicroseconds(2);
+            gpio_set_drive_strength(p, GPIO_DRIVE_STRENGTH_12MA);
+            gpio_disable_pulls(p);
+            gpio_put(p, lvl[i]);
+            gpio_set_dir(p, GPIO_OUT);
+            gpio_set_function(p, GPIO_FUNC_SIO);
+        }
+    }
 #endif
 }
 

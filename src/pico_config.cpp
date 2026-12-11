@@ -11,6 +11,30 @@
 #include <Arduino.h>
 #include "pico_board.h"      /* PICO_HOSTED */
 
+#ifdef PICO_FRUITJAM
+/* On the RP2350 the SDK's flash functions re-enter XIP in the boot ROM's slow
+ * default mode (they save / restore only the PSRAM chip select, m[1]). On the
+ * Fruit Jam the HDMI driver's start-up has set faster flash timings, and left
+ * like that everything run from flash afterwards — both cores — ran many
+ * times slower (Pico2Atari8: games at 1-5 fps; its a8_flash.cpp). So the
+ * flash's read settings (QMI m[0] timing / rcmd / rfmt) are put back right
+ * after, in RAM. Called with interrupts off and the other core parked.
+ * (Here, before the hosted / standalone halves: the Duo XL, hosted, uses it
+ * too - pico_hiscore.cpp, pico_drive.cpp.) */
+#include <hardware/flash.h>
+#include <hardware/structs/qmi.h>
+extern "C" void __no_inline_not_in_flash_func(pico_flash_erase_program)(uint32_t ofs, const uint8_t *data,
+                                                                        size_t len) {
+    uint32_t timing = qmi_hw->m[0].timing, rcmd = qmi_hw->m[0].rcmd, rfmt = qmi_hw->m[0].rfmt;
+    flash_range_erase(ofs, FLASH_SECTOR_SIZE);
+    flash_range_program(ofs, data, len);
+    qmi_hw->m[0].timing = timing;
+    qmi_hw->m[0].rcmd = rcmd;
+    qmi_hw->m[0].rfmt = rfmt;
+    __compiler_memory_barrier();
+}
+#endif
+
 #ifdef PICO_HOSTED
 /* Quad Ultimate CX: no SD card and the flash ROM drive is read-only to us.
  * The display orientation is kept by the Quad instead: it passes it in the
@@ -26,7 +50,7 @@ extern "C" {
     volatile int g_landscape_mode = 1;
     volatile int g_show_fps       = 0;
 }
-#if defined(PICO_GALAGINO_LANDSCAPE_AREA) || defined(PICO_TINY_SCREEN)   /* Duo: the 160x80 panel's */
+#if defined(PICO_GALAGINO_LANDSCAPE_AREA) || defined(PICO_TINY_SCREEN) || defined(PICO_HDMI)   /* Duo: the 160x80 panel's (Duo XL: HDMI's) */
 extern "C" volatile int g_scale_mode;    /* video.cpp */
 extern "C" volatile int g_stretch;       /* video.cpp: landscape Width step */
 #endif
@@ -40,7 +64,7 @@ extern "C" void pico_config_load(void) {
     if (f >= 0) {
         g_landscape_mode = (f & HANDOFF_FLAG_PORTRAIT) ? 0 : 1;
         g_show_fps = (f & HANDOFF_FLAG_SHOW_FPS) ? 1 : 0;
-#if defined(PICO_GALAGINO_LANDSCAPE_AREA) || defined(PICO_TINY_SCREEN)
+#if defined(PICO_GALAGINO_LANDSCAPE_AREA) || defined(PICO_TINY_SCREEN) || defined(PICO_HDMI)
         int sc = (f & HANDOFF_FLAG_SCALE_MASK) >> HANDOFF_FLAG_SCALE_SHIFT;
         g_scale_mode = sc <= SCALE_DROP ? sc : SCALE_SMOOTH;
         g_stretch = (f & HANDOFF_FLAG_WIDTH_MASK) >> HANDOFF_FLAG_WIDTH_SHIFT;
@@ -62,11 +86,24 @@ extern "C" void pico_config_save_show_fps(int on) {
 extern "C" void pico_config_save_scale(int mode) {
     flags_update(HANDOFF_FLAG_SCALE_MASK, (mode << HANDOFF_FLAG_SCALE_SHIFT) & HANDOFF_FLAG_SCALE_MASK);
 }
-#if defined(PICO_GALAGINO_LANDSCAPE_AREA) || defined(PICO_TINY_SCREEN)
+#if defined(PICO_GALAGINO_LANDSCAPE_AREA) || defined(PICO_TINY_SCREEN) || defined(PICO_HDMI)
 extern "C" void pico_config_save_stretch(int idx) {
     g_stretch = (idx >= 0 && idx <= 7) ? idx : 0;
     flags_update(HANDOFF_FLAG_WIDTH_MASK, (g_stretch << HANDOFF_FLAG_WIDTH_SHIFT) & HANDOFF_FLAG_WIDTH_MASK);
 }
+#endif
+#ifdef PICO_HDMI
+/* Duo XL PCB (hosted, HDMI): Scale / Width ride in the handoff flags above;
+ * the screen mode and the Sound row's output are kept for this run only (the
+ * host keeps no room for them; the adapter's settings / our high-score
+ * sector would need a format change).
+ * TODO: keep the HDMI screen mode and the sound output across launches. */
+extern "C" volatile int g_hdmi_mode;     /* video.cpp */
+extern "C" void pico_config_save_hdmi_mode(int m) { g_hdmi_mode = m; }
+#ifdef A8_HDMI_AUDIO
+extern "C" void pico_config_save_sound_output(int o) { (void)o; }
+#endif
+extern "C" void pico_config_flush(void) {}   /* (nothing in flash: the flags are written at once) */
 #endif
 extern "C" int  pico_config_volume(void) { return -1; }        /* the Quad keeps it */
 extern "C" void pico_config_save_volume(int pct) { (void)pct; }
@@ -139,27 +176,6 @@ extern "C" void pico_config_load(void) {
     Serial.printf("[cfg] landscape=%d show_fps=%d volume=%d (%s)\n", g_landscape_mode,
                   g_show_fps, s_cfg.volume, f->magic == CFG_MAGIC ? "flash" : "defaults");
 }
-
-#ifdef PICO_FRUITJAM
-/* On the RP2350 the SDK's flash functions re-enter XIP in the boot ROM's slow
- * default mode (they save / restore only the PSRAM chip select, m[1]). On the
- * Fruit Jam the HDMI driver's start-up has set faster flash timings, and left
- * like that everything run from flash afterwards — both cores — ran many
- * times slower (Pico2Atari8: games at 1-5 fps; its a8_flash.cpp). So the
- * flash's read settings (QMI m[0] timing / rcmd / rfmt) are put back right
- * after, in RAM. Called with interrupts off and the other core parked. */
-#include <hardware/structs/qmi.h>
-extern "C" void __no_inline_not_in_flash_func(pico_flash_erase_program)(uint32_t ofs, const uint8_t *data,
-                                                                        size_t len) {
-    uint32_t timing = qmi_hw->m[0].timing, rcmd = qmi_hw->m[0].rcmd, rfmt = qmi_hw->m[0].rfmt;
-    flash_range_erase(ofs, FLASH_SECTOR_SIZE);
-    flash_range_program(ofs, data, len);
-    qmi_hw->m[0].timing = timing;
-    qmi_hw->m[0].rcmd = rcmd;
-    qmi_hw->m[0].rfmt = rfmt;
-    __compiler_memory_barrier();
-}
-#endif
 
 #ifdef PICO_HDMI
 /* HDMI (Fruit Jam): a flash write runs with interrupts off on core 0, which

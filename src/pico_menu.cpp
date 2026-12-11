@@ -600,7 +600,7 @@ static void draw_menu(TFT_eSPI &tft, int sel) {
     tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
     if (s_wide) {
         tft.setCursor(6, H - HINT_H + 2);
-#ifdef PICO_FRUITJAM
+#if defined(PICO_FRUITJAM) && !defined(PICO_DUO_XL)   /* (the Duo XL has a Menu button) */
         /* the Fruit Jam has no MENU button: START + SELECT (pad) / START + COIN
          * (buttons 2 + 1) held in a game = the list; LEFT / RIGHT act on the
          * Volume and Screen rows only (<= 51 characters) */

@@ -30,7 +30,21 @@
 #define PIN_START  g_pins.start
 #define PIN_SELECT g_pins.coin
 #define PIN_MENU   g_pins.menu
+#ifdef PICO_DUO_XL
+/* Duo XL PCB: pins 64 + bit are the PCA9555 expander's (xl_expander.h, read
+ * from its cache - refreshed on core 0 only, xl_expPoll) */
+#include "xl_expander.h"
+static inline bool pin_low(int p) {
+    if (p >= XL_EXP_PIN_BASE) return xl_expRead((uint8_t)(p - XL_EXP_PIN_BASE)) == 0;
+    return p >= 0 && digitalRead(p) == LOW;
+}
+/* video.cpp: the LCD's second start-up (at 1.2 s), from core 0's polls */
+extern "C" void video_xl_service(void);
+/* video.cpp (hdmi_begin): an expander button held at power-on */
+extern "C" bool pico_input_xl_held(int bit) { return xl_expRead((uint8_t)bit) == 0; }
+#else
 static inline bool pin_low(int p) { return p >= 0 && digitalRead(p) == LOW; }
+#endif
 #else
 /* Direct-GPIO buttons on the PicoCartReader board (active LOW, pull-up). */
 static const int PIN_START  = 0;    /* GP0 -> START */
@@ -395,7 +409,14 @@ static volatile bool s_usbPowerCycle = false;   /* core 0 asks (a flash write), 
 extern "C" void pico_input_core1_usb_poll(void) {
     if (!s_usbStarted) {
         if (!s_usbGo) return;
+#ifdef PICO_DUO_XL
+        /* Duo XL PCB: D+ 1, PIO 2, DMA 11 (GameAdapterRGBPico usb_host.cpp), but
+         * no power pin: the ports' 5 V is the expander's bit 12, I2C, which only
+         * core 0 drives - switched on there (xl_expBegin, pico_input_init) */
+        static const usb_pads_config_t cfg = { 1, -1, 1, 2, 11 };
+#else
         static const usb_pads_config_t cfg = USB_PADS_FRUITJAM;   /* D+ 1, 5 V on 11, PIO 2, DMA 11 */
+#endif
         usb_pads_begin(&cfg);                   /* (its frame timer: on this core) */
         s_usbStarted = true;
     }
@@ -438,13 +459,25 @@ static void usb_poll(void) {
 /* After a flash write (core 0, interrupts were off): the USB devices
  * suspended meanwhile and some never wake — the ports are power-cycled
  * (by core 1, the host's core). */
+#ifdef PICO_DUO_XL
+/* Duo XL PCB: no power-cycle - usb_pads has no power pin here (it is the
+ * expander's), and on the rev-1 board switching the ports' 5 V back on browned
+ * the board out (GameAdapterRGBPico usb_host.cpp skips it there too).
+ * TODO: wake pads that suspended during a flash write another way. */
+extern "C" void pico_input_flash_written(void) {}
+#else
 extern "C" void pico_input_flash_written(void) { s_usbPowerCycle = true; }
+#endif
 #endif  /* PICO_USB_HOST */
 
 /* Core 0 (loop()): keep the 5200 stick fresh while core 1 runs a game.
  * (USB host builds: also the pads and the serial monitor — called from
  * update_screen's frame waits as well.) */
 extern "C" void pico_input_poll(void) {
+#ifdef PICO_DUO_XL
+    xl_expPoll();       /* the buttons (I2C: core 0) - the emulator on core 1 reads the cache */
+    video_xl_service();
+#endif
     rc_stick_read();
 #ifdef PICO_USB_HOST
     usb_poll();
@@ -471,7 +504,12 @@ extern "C" void pico_input_init(void) {
                               g_pins.fire, g_pins.fire2, g_pins.fire3, g_pins.fire4,
                               g_pins.fireb, g_pins.fireb2, g_pins.fireb3,
                               g_pins.joy_click };
+#ifdef PICO_DUO_XL
+    xl_expBegin();       /* the expander's buttons (and the USB-A ports' 5 V on) */
+    for (int p : tablePins) if (p >= 0 && p < XL_EXP_PIN_BASE) pinMode(p, INPUT_PULLUP);
+#else
     for (int p : tablePins) if (p >= 0) pinMode(p, INPUT_PULLUP);
+#endif
 #ifdef PICO_DUO
     const int db9Pins[] = { DUO_DB9_UP, DUO_DB9_DOWN, DUO_DB9_LEFT, DUO_DB9_RIGHT };
     for (int p : db9Pins) pinMode(p, INPUT_PULLUP);
@@ -599,6 +637,14 @@ extern "C" unsigned char PICO_HOT_RAM(buttons_get)(void) {
      * - pico_audio.cpp menu_tick; here only the I2S feed and the jack.) */
     if (!g_menu_done && get_core_num() == 0) {
         pico_audio_menu_poll();
+    }
+#endif
+#ifdef PICO_DUO_XL
+    /* the expander's buttons: I2C on core 0 only (every list screen polls here;
+     * in a game core 0's loop does it, pico_input_poll) */
+    if (get_core_num() == 0) {
+        xl_expPoll();
+        video_xl_service();
     }
 #endif
     /* 1 ms cache — human rapid-tap max ~10 Hz gives a press duration
