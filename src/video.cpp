@@ -2409,16 +2409,27 @@ extern "C" void video_xl_service(void) {
       hdmi_irq_lines = 0;
       const uint32_t mx = hdmi_irq_max;
       hdmi_irq_max = 0;
-      Serial.printf("[video] menu: HDMI %lu frames, line IRQ %.1f%% (longest %lu us), LCD %lu frames, heap %d\n",
-                    (unsigned long)(fr - last_fr), us / 10000.0, (unsigned long)mx,
-                    (unsigned long)(lcd_frames - last_lcd), rp2040.getFreeHeap());
-      xl_dbg("[xl] %6lu ms  menu: HDMI %lu frames/s, line IRQ %lu us/s (longest %lu us), LCD %lu frames, heap %d\n",
+      /* (into a buffer on the stack, then out: Print::printf takes a line
+       * past 63 characters from the heap - new / delete, the Arduino core's
+       * malloc / free with interrupts off, HDMI's DMA interrupt held up:
+       * the stream restarts with sound on, 2026-12-13) */
+      /* (and no heap figure here any more: rp2040.getFreeHeap() is mallinfo(),
+       * which walks the heap with interrupts off too - twice a second) */
+      char ml[160];
+      snprintf(ml, sizeof ml, "[video] menu: HDMI %lu frames, line IRQ %lu.%lu%% (longest %lu us), LCD %lu frames\n",
+               (unsigned long)(fr - last_fr), (unsigned long)(us / 10000), (unsigned long)(us / 1000 % 10),
+               (unsigned long)mx, (unsigned long)(lcd_frames - last_lcd));
+      Serial.print(ml);
+      xl_dbg("[xl] %6lu ms  menu: HDMI %lu frames/s, line IRQ %lu us/s (longest %lu us), LCD %lu frames\n",
              (unsigned long)now, (unsigned long)(fr - last_fr), (unsigned long)us, (unsigned long)mx,
-             (unsigned long)(lcd_frames - last_lcd), rp2040.getFreeHeap());
+             (unsigned long)(lcd_frames - last_lcd));
       last = now;
       last_fr = fr;
       last_lcd = lcd_frames;
     }
+#if XL_DEBUG_UART
+    xl_hdmi_watch();                         /* (the restarts and late interrupts in the menus too) */
+#endif
   }
   if (lcd_again || millis() < XL_LCD_AGAIN_MS) return;
   lcd_again = true;
