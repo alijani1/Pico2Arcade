@@ -1952,6 +1952,7 @@ static int lcd_x = 0, lcd_w = LCD_W;        /* the frame going: its columns */
 static int lcd_game_w = -1;                 /* the game width the LCD's sides were cleared for (-1: not) */
 static volatile bool lcd_game_due = false;  /* Video::write: a finished game frame to send */
 static volatile bool lcd_menu = true;       /* the canvas is up */
+static volatile bool lcd_menu_off = false;  /* the menus on HDMI only: the canvas not sent (video_xl_service) */
 static volatile bool lcd_hold = false;      /* core 0's thread is using the panel */
 static volatile bool lcd_canvas_force = true;   /* send the canvas even if unchanged */
 static uint32_t lcd_menu_at = 0, lcd_canvas_sum = 0;
@@ -2095,7 +2096,7 @@ static bool PICO_HOT_RAM(lcd_step)(void) {
       wide_sp_row[0] = wide_sp_row[1] = -1;                  /* a new frame */
       if (wide_w != lcd_game_w) { lcd_x = 0; lcd_w = LCD_W; lcd_game_w = wide_w; }   /* sides cleared once */
       else                      { lcd_x = (LCD_W - wide_w) / 2; lcd_w = wide_w; }
-    } else if (lcd_menu && canvas8 && millis() - lcd_menu_at >= LCD_MENU_MS) {
+    } else if (lcd_menu && !lcd_menu_off && canvas8 && millis() - lcd_menu_at >= LCD_MENU_MS) {
       lcd_menu_at = millis();
       const uint32_t h = lcd_canvas_hash(canvas8);
       if (h == lcd_canvas_sum && !lcd_canvas_force) return true;   /* unchanged */
@@ -2112,7 +2113,7 @@ static bool PICO_HOT_RAM(lcd_step)(void) {
     lcd_next_y = -1;
   }
   /* the source went (game start / a thread wants the panel): drop the frame */
-  if (lcd_hold || (lcd_src_game ? !hdmi_game : (!lcd_menu || !canvas8))) {
+  if (lcd_hold || (lcd_src_game ? !hdmi_game : (!lcd_menu || lcd_menu_off || !canvas8))) {
     if (busy) return true;
     tft.endWrite();
     lcd_y = -1;
@@ -2229,6 +2230,8 @@ static void xl_lcd_begin(void) {
   Serial.printf("[video] PSRAM %lu KB\n", (unsigned long)(rp2040.getPSRAMSize() / 1024));
 }
 
+static void xl_lcd_hdmi_note(const char *title = "Playing on HDMI", bool yellow = true);
+static bool xl_menu_screen_redo = true;     /* the menus' screens set again (the LCD's init again: 120 MHz, blank) */
 /* Core 0's polls (pico_input.cpp: buttons_get, pico_input_poll): the second
  * LCD init once 1.2 s have gone by; and in the menus the once-a-second numbers
  * (in a game: fps_stats_tick). */
@@ -2238,9 +2241,51 @@ extern "C" void video_xl_service(void) {
     /* the game list: Game screen LCD = no HDMI here either (the row's change
      * at once); the LCD shows the list in every setting - HDMI only, with no
      * TV, would leave no screen to change it back on */
-    xl_hdmi_pins(g_xl_game_screen != 2);
-    static uint32_t last = 0, last_fr = 0, last_lcd = 0;
+    /* (2026-12-13: the menus as the game, the Game screen row - Auto: a TV =
+     * HDMI only, none = the LCD only; HDMI: HDMI only while a TV answers,
+     * else the LCD too (a screen to change it back on); Both: the LCD at
+     * XL_LCD_BOTH_HZ. Before, both screens in every setting but LCD, the LCD
+     * at 120 MHz beside HDMI - the TV lost the picture in the menus more
+     * often than in games (bench: garbled lines and lost sync at 120 MHz).
+     * The TV probed once a second, as in a game.) */
     const uint32_t now = millis();
+    {
+      static uint32_t probe_at = 0;
+      static bool tv = false, first = true;
+      static bool was_lcd = true, was_both = false;
+      static int was_gs = -1;
+      static const char *const GS[4] = { "Auto", "HDMI", "LCD", "Both" };
+      const int gs = (g_xl_game_screen >= 0 && g_xl_game_screen <= 3) ? g_xl_game_screen : 0;
+      if (gs <= 1 && (first || now - probe_at >= 1000)) { probe_at = now; tv = pico_input_xl_tv_present(); }
+      const bool hdmi = gs == 1 || gs == 3 || (gs == 0 && tv);
+      const bool lcd = gs >= 2 || !tv;
+      const bool both = hdmi && lcd;
+      xl_hdmi_pins(hdmi);
+      if (xl_menu_screen_redo || lcd != was_lcd || both != was_both || (!lcd && gs != was_gs)) {   /* (the note names the row's setting) */
+        xl_menu_screen_redo = false;
+        lcd_hold = true;                     /* (the panel idle: no canvas frame going) */
+        lcd_wait_idle();
+        if (tft.DMA_Enabled) tft.dmaWait();
+        spi_set_baudrate(spi1, both ? XL_LCD_BOTH_HZ : SPI_FREQUENCY);
+        lcd_menu_off = !lcd;
+        if (!lcd) xl_lcd_hdmi_note("Menu on HDMI", false);
+        lcd_canvas_force = true;
+        lcd_menu_at = now - LCD_MENU_MS;     /* (on again: the canvas at once) */
+        lcd_hold = false;
+        if (!first || !lcd || both) {
+          Serial.printf("[video] menu: Game screen %s%s: %s, SPI1 %lu Hz\n", GS[gs],
+                        gs <= 1 ? (tv ? " (TV found)" : " (no TV)") : "",
+                        !lcd ? "HDMI only" : hdmi ? "both" : "LCD only", (unsigned long)spi_get_baudrate(spi1));
+          xl_dbg("[xl] %6lu ms  menu: Game screen %s%s: %s\n", (unsigned long)now, GS[gs],
+                 gs <= 1 ? (tv ? " (TV found)" : " (no TV)") : "", !lcd ? "HDMI only" : hdmi ? "both" : "LCD only");
+        }
+      }
+      first = false;
+      was_lcd = lcd;
+      was_both = both;
+      was_gs = gs;
+    }
+    static uint32_t last = 0, last_fr = 0, last_lcd = 0;
     if (now - last >= 1000) {
       const uint32_t fr = hdmi.get_frame_count(), us = hdmi_irq_us;
       hdmi_irq_us = 0;
@@ -2265,6 +2310,7 @@ extern "C" void video_xl_service(void) {
   if (tft.DMA_Enabled) tft.dmaWait();
   lcd_init_panel();
   lcd_menu_at = millis() - LCD_MENU_MS;     /* the canvas again at once */
+  xl_menu_screen_redo = true;               /* (its rate and the HDMI note again: the next poll) */
   lcd_hold = false;
   Serial.printf("[video] LCD init again at %lu ms\n", (unsigned long)millis());
   xl_dbg("[xl] %5lu ms  LCD init again\n", (unsigned long)millis());
@@ -2287,7 +2333,7 @@ extern "C" void video_xl_quiesce(void) {
 }
 
 /* The LCD while the game is on HDMI only. */
-static void xl_lcd_hdmi_note(void) {
+static void xl_lcd_hdmi_note(const char *title, bool yellow) {
   static const char *const GS[4] = { "Auto", "HDMI", "LCD", "Both" };
   const int gs = (g_xl_game_screen >= 0 && g_xl_game_screen <= 3) ? g_xl_game_screen : 0;
   char line[40];
@@ -2298,11 +2344,11 @@ static void xl_lcd_hdmi_note(void) {
   tft.setTextFont(4);
   tft.setTextSize(1);
   tft.setTextDatum(MC_DATUM);
-  tft.drawString("Playing on HDMI", tft.width() / 2, tft.height() / 2 - 20);
+  tft.drawString(title, tft.width() / 2, tft.height() / 2 - 20);
   tft.setTextFont(2);
   tft.drawString(line, tft.width() / 2, tft.height() / 2 + 14);
   tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-  tft.drawString("Yellow: change", tft.width() / 2, tft.height() / 2 + 34);
+  if (yellow) tft.drawString("Yellow: change", tft.width() / 2, tft.height() / 2 + 34);   /* (the menus: the row) */
   tft.setTextDatum(TL_DATUM);
   tft.endWrite();
 }
@@ -2443,7 +2489,8 @@ static void xl_lcd_to_game(void) {
     xl_lcd_game_on = b && !hdmi_only;
     xl_tv_seen = tv;
     xl_hdmi_pins(!b || !(gs == 2 || (gs == 0 && !tv)));   /* (no LCD buffers: HDMI stays) */
-    if (lcd_up && (gs == 3 || hdmi_only)) spi_set_baudrate(spi1, XL_LCD_BOTH_HZ);
+    if (lcd_up) spi_set_baudrate(spi1, (gs == 3 || hdmi_only) ? XL_LCD_BOTH_HZ : SPI_FREQUENCY);   /* (the menus may have left 60 MHz) */
+    lcd_menu_off = false;
     if (lcd_up && hdmi_only) xl_lcd_hdmi_note();   /* (the panel idle: lcd_wait_idle above) */
     Serial.printf("[video] Game screen %s%s: %s, SPI1 %lu Hz\n", GS[gs],
                   gs == 0 ? (tv ? " (TV found)" : " (no TV)") : "",
