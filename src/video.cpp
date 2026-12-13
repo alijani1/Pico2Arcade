@@ -1800,9 +1800,34 @@ static void PICO_HOT_RAM(lcd_make_canvas)(uint16_t *buf, int y0, const uint8_t *
 /* ... or the game: rows y0.. of the scaled picture - lcd_w wide (the picture
  * only), or 320 with black sides (lcd_w = LCD_W, clearing them). */
 static const int LCD_OV_X = 1, LCD_OV_Y = 2;     /* the LCD's FPS box (lcd_ov_px), top left */
+static int lcd_push_x[2], lcd_push_w[2];        /* where each band buffer goes (lcd_step) */
 static void PICO_HOT_RAM(lcd_make_game)(uint16_t *buf, int y0, int k) {
   const int w = wide_w;
   int x = 0;
+  /* The bands at the FPS box's rows: the whole width, the box in the left
+   * bar (bench 2026-12-13: sent on its own - pushImage, then DMA - each box
+   * landed below the last, a column of them down the bar, never updated) */
+  if (lcd_w != LCD_W && y0 < LCD_OV_Y + LCD_OV_H) {
+    x = (LCD_W - w) / 2;
+    for (int r = 0; r < LCD_BAND; r++) {
+      uint16_t *d = buf + r * LCD_W;
+      for (int i = 0; i < x; i++) d[i] = 0;
+      for (int i = x + w; i < LCD_W; i++) d[i] = 0;
+      wide_scale_rows(frame_buf, d + x, y0 + r, y0 + r + 1);
+    }
+    lcd_band_w[k] = -1;
+    lcd_push_x[k] = 0;
+    lcd_push_w[k] = LCD_W;
+    if (g_show_fps && lcd_ov_have && x >= LCD_OV_X + LCD_OV_W)
+      for (int r = 0; r < LCD_BAND; r++) {
+        const int oy = y0 + r - LCD_OV_Y;
+        if (oy < 0 || oy >= LCD_OV_H) continue;
+        memcpy(buf + r * LCD_W + LCD_OV_X, lcd_ov_px + oy * LCD_OV_W, LCD_OV_W * sizeof(uint16_t));
+      }
+    return;
+  }
+  lcd_push_x[k] = lcd_x;
+  lcd_push_w[k] = lcd_w;
   if (lcd_w == LCD_W) {
     x = (LCD_W - w) / 2;
     if (lcd_band_w[k] != w) {
@@ -1850,23 +1875,6 @@ static bool PICO_HOT_RAM(lcd_step)(void) {
   const bool busy = tft.DMA_Enabled && tft.dmaBusy();
   if (lcd_y < 0) {                          /* no frame going: start one? */
     if (busy || lcd_hold) return true;
-    /* Show FPS in a game: the box in the left side bar, if it fits there
-     * (the bands don't cover the bars) - when new, and black when off */
-    if (hdmi_game && xl_lcd_game_on && lcd_ov_dirty) {
-      lcd_ov_dirty = false;
-      const int bar = (LCD_W - wide_w) / 2;
-      if (bar >= LCD_OV_W + 1) {
-        /* (through DMA, as the bands: pushImage / fillRect here didn't
-         * place it - each box went on where the last ended, a column of
-         * them down the bar, bench 2026-12-13) */
-        if (!(g_show_fps && lcd_ov_have)) memset(lcd_ov_px, 0, sizeof(lcd_ov_px));
-        tft.startWrite();
-        if (tft.DMA_Enabled) { tft.pushImageDMA(LCD_OV_X, LCD_OV_Y, LCD_OV_W, LCD_OV_H, lcd_ov_px); tft.dmaWait(); }
-        else                 tft.pushImage(LCD_OV_X, LCD_OV_Y, LCD_OV_W, LCD_OV_H, lcd_ov_px);
-        tft.endWrite();
-        return true;
-      }
-    }
     if (lcd_game_due && hdmi_game) {
       if (lcd_render_busy) return true;     /* (due once the render is done - it is, here) */
       lcd_game_due = false;
@@ -1912,8 +1920,9 @@ static bool PICO_HOT_RAM(lcd_step)(void) {
   }
   if (busy) return true;                    /* the band before is still going out */
   if (lcd_next_y >= 0) {
-    if (tft.DMA_Enabled) tft.pushImageDMA(lcd_x, lcd_next_y, lcd_w, LCD_BAND, lcd_bands[lcd_buf]);
-    else                 tft.pushImage(lcd_x, lcd_next_y, lcd_w, LCD_BAND, lcd_bands[lcd_buf]);
+    const int px = lcd_src_game ? lcd_push_x[lcd_buf] : lcd_x, pw = lcd_src_game ? lcd_push_w[lcd_buf] : lcd_w;
+    if (tft.DMA_Enabled) tft.pushImageDMA(px, lcd_next_y, pw, LCD_BAND, lcd_bands[lcd_buf]);
+    else                 tft.pushImage(px, lcd_next_y, pw, LCD_BAND, lcd_bands[lcd_buf]);
     lcd_buf ^= 1;
     lcd_next_y = -1;
     if (may_make && lcd_y < LCD_H) {        /* the one after, while that one goes out */
