@@ -164,6 +164,7 @@ static uint16_t frame_buf[GAME_W * GAME_H];
  * at power-on back to the default) as in Pico2Atari8's a8_settings.cpp. */
 #include "drivers/dvhstx/dvhstx.hpp"
 #include "hardware/structs/hstx_ctrl.h"
+#include "hardware/structs/hstx_fifo.h"
 #include "hardware/structs/xip_ctrl.h"
 #include "hardware/gpio.h"
 
@@ -204,7 +205,23 @@ static volatile uint32_t xl_render_overlap = 0, xl_render_late_max = 0, xl_rende
 /* The once-a-second numbers (Video::write left them due), timed: on the
  * bench a 21 ms hold-up of core 0 came once a second. */
 static uint32_t xl_stats_us = 0;
+/* HDMI sync loss hunt (bench 2026-12-13: the TV loses the picture a few
+ * times a game, HDMI only too; the driver's frame count stays 60): the line
+ * interrupt's gaps (hdmi_line) - one late by more than XL_GAP_US means the
+ * driver's DMA may have run out of lines for the HSTX - and the HSTX FIFO's
+ * level as it sees it; a line on the debug UART at once (xl_hdmi_watch), with
+ * what was going on, to match with the TV's blank-outs. */
+#ifndef XL_GAP_US
+#define XL_GAP_US 100
+#endif
+static volatile uint32_t xl_gap_n = 0, xl_gap_us = 0, xl_gap_line = 0, xl_gap_row = 0, xl_gap_ms = 0;
+static volatile uint32_t xl_gap_max = 0, xl_fifo_min = 0xFF, xl_fifo_empty = 0;
+static volatile bool xl_gap_lcd = false, xl_gap_emu = false;
+static volatile uint32_t xl_probe_ms = 0, xl_probe_us = 0;     /* the TV check (Auto): when, how long */
+static void xl_hdmi_watch(void);
+static bool lcd_y_now(void);                               /* an LCD frame going (below) */
 static void xl_wait_extras(void) {
+  xl_hdmi_watch();
   Video *v = xl_stats_video;
   if (!v) return;
   xl_stats_video = nullptr;
@@ -410,6 +427,27 @@ static volatile bool xl_hdmi_pins_on = true;   /* HDMI's pins to the HSTX (xl_hd
 static void __not_in_flash_func(hdmi_line)(uint32_t v_scanline, uint32_t active_line, uint32_t *dst) {
   (void)v_scanline;
 #ifdef PICO_DUO_XL
+  {
+    static uint32_t last = 0;
+    const uint32_t now = timer_hw->timerawl;
+    if (active_line != 0 && last) {
+      const uint32_t gap = now - last;
+      if (gap > xl_gap_max) xl_gap_max = gap;
+      if (gap > XL_GAP_US) {
+        xl_gap_n++;
+        xl_gap_us = gap;
+        xl_gap_line = active_line;
+        xl_gap_row = (uint32_t)cur_row;
+        xl_gap_ms = now / 1000;
+        xl_gap_lcd = lcd_y_now();
+        xl_gap_emu = g_emu_busy != 0;
+      }
+    }
+    last = now;
+    const uint32_t st = hstx_fifo_hw->stat;
+    if ((st & HSTX_FIFO_STAT_LEVEL_BITS) < xl_fifo_min) xl_fifo_min = st & HSTX_FIFO_STAT_LEVEL_BITS;
+    if (st & HSTX_FIFO_STAT_EMPTY_BITS) xl_fifo_empty++;
+  }
   /* HDMI off in a game (Game screen LCD): nobody sees the line - no making
    * it (34 % of core 0, bench 2026-12-13: the LCD had no time left in Xevious) */
   if (!xl_hdmi_pins_on && hdmi_game) return;
@@ -1847,6 +1885,7 @@ static uint16_t lcd_pal[256];               /* RGB332 -> RGB565, byte-swapped as
 static alarm_pool_t *lcd_pool = nullptr;    /* the timer's own pool, lowest priority */
 static repeating_timer_t lcd_timer;
 static volatile int lcd_y = -1;             /* the next band to make (-1: no frame going) */
+static bool lcd_y_now(void) { return lcd_y >= 0; }
 static int lcd_next_y = -1;                 /* the band made and waiting for the DMA (-1: none) */
 static int lcd_buf = 0;                     /* lcd_bands[lcd_buf]: that band's buffer */
 static bool lcd_src_game = false;           /* the frame going: the game (else the canvas) */
@@ -2249,6 +2288,23 @@ static void xl_game_screen_apply(void) {
   xl_dbg("[xl] %6lu ms  Game screen %s%s: %s\n", (unsigned long)millis(), XL_GS_NAMES[gs],
          gs == 0 ? (xl_tv_seen ? " (TV found)" : " (no TV)") : "", hdmi_only ? "HDMI only" : "LCD on");
 }
+/* xl_wait_extras, every frame: a late line interrupt seen (hdmi_line) - a
+ * line at once, with what was going on then; and every 10 s the longest gap
+ * and the HSTX FIFO's lowest level (xl_hdmi_watch_10s, the 10 s line). */
+static void xl_hdmi_watch(void) {
+  static uint32_t seen = 0;
+  const uint32_t n = xl_gap_n;
+  if (n == seen) return;
+  seen = n;
+  static const char *const GS[4] = { "Auto", "HDMI", "LCD", "Both" };
+  const int gs = (g_xl_game_screen >= 0 && g_xl_game_screen <= 3) ? g_xl_game_screen : 0;
+  const uint32_t ms = xl_gap_ms;
+  xl_dbg("[xl] %6lu ms  HDMI: line interrupt %lu us late-gap before line %lu (%lu so far); render row %lu, "
+         "LCD frame %s, emulator %s, %s; TV check %ld ms before (%lu us)\n",
+         (unsigned long)ms, (unsigned long)xl_gap_us, (unsigned long)xl_gap_line, (unsigned long)n,
+         (unsigned long)xl_gap_row, xl_gap_lcd ? "going" : "idle", xl_gap_emu ? "busy" : "idle",
+         hdmi_game ? GS[gs] : "menu", xl_probe_ms ? (long)(ms - xl_probe_ms) : -1L, (unsigned long)xl_probe_us);
+}
 static void xl_tv_watch(void) {
   static uint32_t at = 0;
   static bool yellow_was = true;            /* (held into the game: not a press) */
@@ -2267,7 +2323,10 @@ static void xl_tv_watch(void) {
   yellow_was = yellow;
   if (g_xl_game_screen == 0 && now - at >= 1000) {
     at = now;
+    const uint32_t p0 = time_us_32();
     const bool tv = pico_input_xl_tv_present();
+    xl_probe_us = time_us_32() - p0;
+    xl_probe_ms = p0 / 1000;
     if (tv != xl_tv_seen) { xl_tv_seen = tv; pending = true; }
   }
   /* an LCD frame going out: sent to its end first (the render is over: all
@@ -2722,12 +2781,22 @@ void Video::fps_stats_tick(void) {
                (unsigned long)a_rp[3], wide_w, LCD_BAND, (unsigned long)(lcd_mk_n ? lcd_mk_sum / lcd_mk_n : 0),
                (unsigned long)lcd_mk_max, (unsigned long)send_us);
       lcd_mk_max = lcd_mk_sum = lcd_mk_n = 0;
+      char l4[200];
+      snprintf(l4, sizeof l4, "[xl] %6lu ms  10 s: HDMI line interrupts: longest gap %lu us, %lu late (> %d us) so far; "
+               "HSTX FIFO lowest %lu, empty seen %lu times\n",
+               (unsigned long)now, (unsigned long)xl_gap_max, (unsigned long)xl_gap_n, XL_GAP_US,
+               (unsigned long)xl_fifo_min, (unsigned long)xl_fifo_empty);
+      xl_gap_max = 0;
+      xl_fifo_min = 0xFF;
+      xl_fifo_empty = 0;
       Serial.print(l1);
       Serial.print(l2);
       Serial.print(l3);
+      Serial.print(l4);
       xl_dbg("%s", l1);
       xl_dbg("%s", l2);
       xl_dbg("%s", l3);
+      xl_dbg("%s", l4);
     }
   }
 #else
