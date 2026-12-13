@@ -313,7 +313,8 @@ static inline void scobra_prepare_frame(void) {
   }
 
   /* star twinkle: a different subset every second */
-  if(++scobra_star_frames >= 30) {           /* prepare_frame runs at 30 Hz */
+  extern int g_frame_hz;                     /* galagino.cpp */
+  if(++scobra_star_frames >= g_frame_hz) {   /* prepare_frame runs at 30 Hz (60: HDMI, LCD streaming) */
     scobra_star_frames = 0;
     scobra_star_step = (scobra_star_step >= 5) ? 2 : scobra_star_step + 1;
   }

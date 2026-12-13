@@ -9,6 +9,21 @@
 
 #include "pico_compat.h"    /* Pico2Arcade port: Arduino.h + ESP32→Pico shims */
 #include "config.h"
+/* Game frames drawn a second - 60, or 30 with the half rate (an SPI panel) -
+ * for what prepare_frame counts in frames (Scramble's stars, Galaga's) */
+#if defined(PICO_HDMI)
+int g_frame_hz = 60;
+#else
+int g_frame_hz = 30;
+#endif
+/* Quad / Duo 5200 (landscape, scaled band by band): the LCD's bands streamed
+ * during the render, the whole frame at 60 Hz (video.cpp, Streaming) */
+#if defined(PICO_GALAGINO_LANDSCAPE_AREA) && defined(PICO_GALAGINO_LANDSCAPE_HSCALE) && !defined(PICO_HDMI) && !defined(PICO_DUO_XL)
+#define LCD_STREAM_BOARD 1
+extern "C" bool video_lcd_stream_on(void);
+extern "C" void video_lcd_stream_begin(void);
+extern "C" void video_lcd_stream_late(uint32_t core0_us, bool late);
+#endif
 
 #include "driver/i2s.h"     /* Pico2Arcade: local no-op stub, see src/driver/i2s.h */
 #include "video.h"
@@ -984,6 +999,28 @@ XEVIOUS_END
   if (!emu_started) hdmi_emu_go(hdmi_vblanks);
   (void)frame_base;
 #elif defined(VIDEO_HALF_RATE)
+#ifdef LCD_STREAM_BOARD
+  /* Quad / Duo 5200, landscape: the whole frame every 60 Hz frame, the LCD's
+   * bands sent while it's drawn (video.cpp, Streaming) - the half rate below
+   * showed 30 frames a second, each two halves from two emulated frames */
+  g_frame_hz = video_lcd_stream_on() ? 60 : 30;
+  if (g_frame_hz == 60) {
+    video_lcd_stream_begin();
+    for(int c=0;c<36;c+=6) {
+      for(int k=0;k<6;k++) { render_line(c+k); tft.write(frame_buffer, 224*8); }
+      snd_transmit();
+    }
+    const uint32_t deadline = frame_base + 16667u;
+    const uint32_t core0_us = micros() - t0;
+    video_lcd_stream_late(core0_us, (int32_t)(micros() - deadline) > 0);
+    while ((int32_t)(deadline - micros()) > 1500) delay(1);
+    while ((int32_t)(deadline - micros()) > 0) tight_loop_contents();
+    xTaskNotifyGive(emulationtask);           /* one vblank: one emulated frame */
+    frame_base += 16667u;
+    if ((int32_t)(micros() - frame_base) > 16667) frame_base = micros();
+  } else
+#endif
+  {
   // render and transmit screen in two halfs as the display
   // running at 40Mhz can only update every second 60 hz game frame
   for(int half=0;half<2;half++) {
@@ -1017,6 +1054,7 @@ XEVIOUS_END
   // instead of racing to catch up.
   frame_base += 33333u;
   if ((int32_t)(micros() - frame_base) > 33333) frame_base = micros();
+  }
 #else
   #warning FULL SPEED
   
@@ -1049,7 +1087,7 @@ XEVIOUS_END
 #ifdef PICO_HDMI
   stars_scroll_y += speeds[starcontrol & 7];      /* (HDMI: every frame) */
 #else
-  stars_scroll_y += 2*speeds[starcontrol & 7];
+  stars_scroll_y += (g_frame_hz == 60 ? 1 : 2) * speeds[starcontrol & 7];   /* (LCD streaming: every frame) */
 #endif
 #endif
 }

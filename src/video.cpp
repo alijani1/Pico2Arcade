@@ -2599,6 +2599,66 @@ static void push_landscape_wide(void) {
   }
   if (dma) { tft.dmaWait(); tft.endWrite(); }
 }
+
+/* ---- Streaming (Quad / Duo 5200, landscape, 2026-12-13) --------------------
+ * As the Duo XL's LCD: every game frame drawn whole at 60 Hz (galagino.cpp
+ * update_screen, video_lcd_stream_begin) and each band scaled and sent by DMA
+ * as soon as the rows it needs are drawn (Video::write) - the panel's send
+ * runs during the render instead of after it, where render + send didn't fit
+ * one 16.7 ms frame and the screen ran at 30 (two halves from two emulated
+ * frames). Frames that run late too often (a heavy game, Smooth at 320):
+ * streaming off for the game, back to the half rate (video_lcd_stream_late). */
+#define LCD_STREAM 1
+static bool lw_stream_ok = true, lw_streaming = false;
+static int lw_y0 = -1, lw_b = 0;
+static uint32_t lw_late = 0, lw_frames = 0, lw_core0_max = 0, lw_late_s = 0;
+extern "C" bool video_lcd_stream_on(void) { return is_landscape_locked && lw_stream_ok && tft.DMA_Enabled; }
+extern "C" void video_lcd_stream_begin(void) { lw_streaming = true; }
+/* galagino.cpp, after each streamed frame: core 0's time for it (render,
+ * scaling, waits for the panel) and whether it ran past its 16.7 ms */
+extern "C" void video_lcd_stream_late(uint32_t core0_us, bool late) {
+  if (core0_us > lw_core0_max) lw_core0_max = core0_us;
+  if (late) { lw_late++; lw_late_s++; }
+  if (++lw_frames < 120) return;
+  if (lw_late > 30) {
+    lw_stream_ok = false;
+    Serial.printf("[video] LCD streaming off for this game: %lu of 120 frames late (core 0 %lu us at most) - half rate\n",
+                  (unsigned long)lw_late, (unsigned long)lw_core0_max);
+  }
+  lw_late = 0;
+  lw_frames = 0;
+}
+static void PICO_HOT_RAM(lw_pump)(int rows_done) {
+  while (lw_y0 >= 0 && lw_y0 < LANDSCAPE_H) {
+    const Tap t = wide_rows[lw_y0 + WIDE_BAND - 1];          /* the band's last row: its sources drawn? */
+    if (rows_done < GAME_H && (int)t.a + (t.w1 ? 1 : 0) >= rows_done) return;
+    wide_scale_rows(frame_buf, wide_band[lw_b], lw_y0, lw_y0 + WIDE_BAND);
+    tft.pushImageDMA(push_x_off, lw_y0, wide_w, WIDE_BAND, wide_band[lw_b]);   /* waits for the band before */
+    lw_b ^= 1;
+    lw_y0 += WIDE_BAND;
+  }
+}
+static void lw_frame_begin(void) {
+  const int mode = g_scale_mode, step = g_stretch;
+  if (mode != wide_built_mode || step != wide_built_step) {   /* (as push_landscape_wide) */
+    const int oldw = wide_w;
+    wide_build(mode, step);
+    if (wide_w != oldw || push_x_off != (320 - wide_w) / 2) {
+      push_x_off = (320 - wide_w) / 2;
+      tft.fillScreen(TFT_BLACK);
+    }
+    pico_config_save_stretch(step);           /* no-op if unchanged */
+  }
+  wide_sp_row[0] = wide_sp_row[1] = -1;       /* a new frame */
+  tft.startWrite();
+  lw_y0 = 0;
+}
+static void lw_frame_end(void) {
+  lw_pump(GAME_H);                            /* the last bands */
+  tft.dmaWait();
+  tft.endWrite();                             /* (the FPS box next: the panel free) */
+  lw_y0 = -1;
+}
 #endif
 
 void Video::write(uint16_t *colors, uint32_t len) {
@@ -2617,6 +2677,12 @@ void Video::write(uint16_t *colors, uint32_t len) {
   memcpy(&frame_buf[cur_row * GAME_W], colors, (size_t)rows * GAME_W * 2);
 
   cur_row += rows;
+#ifdef LCD_STREAM
+  if (lw_streaming && cur_row < GAME_H) {     /* the bands whose rows are drawn */
+    if (lw_y0 < 0) lw_frame_begin();
+    lw_pump(cur_row);
+  }
+#endif
 #ifdef PICO_DUO_XL
   /* the LCD follows the render: rows drawn so far, then its next band(s) */
   if (hdmi_game && xl_lcd_game_on && cur_row < GAME_H) {
@@ -2643,6 +2709,13 @@ void Video::write(uint16_t *colors, uint32_t len) {
 #elif defined(PICO_GALAGINO_LANDSCAPE)
     if (is_landscape_locked) {
 #ifdef LANDSCAPE_WIDE
+#ifdef LCD_STREAM
+      if (lw_streaming) {
+        if (lw_y0 < 0) lw_frame_begin();
+        lw_frame_end();
+        lw_streaming = false;
+      } else
+#endif
       push_landscape_wide();
 #else
       downscale_288_to_240(frame_buf, scaled_buf);
@@ -2873,6 +2946,14 @@ void Video::fps_stats_tick(void) {
 #else
   Serial.printf("[video] screen %.1f fps  emu %.1f fps  cpu %.2f ms/frame (%.0f%%)\n",
                 scr_fps, emu_fps, emu_ms, emu_ms / FRAME_BUDGET_MS * 100.0f);
+#ifdef LCD_STREAM
+  if (lw_stream_ok && is_landscape_locked) {
+    Serial.printf("[video] LCD streaming: core 0 %lu us a frame at most (of 16667), %lu late\n",
+                  (unsigned long)lw_core0_max, (unsigned long)lw_late_s);
+    lw_core0_max = 0;
+    lw_late_s = 0;
+  }
+#endif
 #ifdef PICO_HDMI
   {
     /* XIP cache (shared by both cores) over the last second: accesses and
