@@ -62,6 +62,14 @@ static void xl_lcd_to_game(void);                      /* hdmi_game_start: the c
 /* core 0 renders a game frame (from the HDMI vertical blank to Video::write's
  * last strip): the LCD's timer makes no game band meanwhile */
 static volatile bool lcd_render_busy = false;
+/* (Since, bench 2026-12-13: the LCD's game frame follows the render instead -
+ * started with it, each band made once its source rows are drawn, so an LCD
+ * frame is one game frame and its bands also go out during the render. Before,
+ * its 20 bands went out only in the ~5 ms after the render, a frame over 2-4
+ * game frames: moving things doubled ("ghosts"), 15 frames/s in Both.)
+ * lcd_rows_ready: frame_buf's rows done in this frame (Video::write). */
+static volatile int lcd_rows_ready = GAME_H;
+static void xl_lcd_render_start(void);
 static bool lcd_step(void);
 static volatile bool lcd_worked = false;           /* lcd_step made a band this time */
 static Video *volatile xl_stats_video = nullptr;   /* Video::write: the once-a-second numbers are due */
@@ -993,6 +1001,7 @@ int video_hdmi_wait_vblank(void) {
     frame_at = now;
   }
   lcd_render_busy = true;                        /* the render starts: the LCD's timer waits (xl_lcd_tick) */
+  xl_lcd_render_start();                         /* the LCD's frame with this render */
 #endif
   return gone > 4 ? 4 : (int)gone;               /* (a long stall: not a burst of frames) */
 }
@@ -1960,7 +1969,6 @@ static bool PICO_HOT_RAM(lcd_step)(void) {
   if (lcd_y < 0) {                          /* no frame going: start one? */
     if (busy || lcd_hold) return true;
     if (lcd_game_due && hdmi_game) {
-      if (lcd_render_busy) return true;     /* (due once the render is done - it is, here) */
       lcd_game_due = false;
       lcd_src_game = true;
       /* Both (HDMI on too): the LCD picks the nearest pixels, whatever the
@@ -2001,8 +2009,14 @@ static bool PICO_HOT_RAM(lcd_step)(void) {
   }
   /* (no game band made while core 0 renders: frame_buf is changing, and the
    * render must have the core - a band already made still goes out) */
-  const bool may_make = !(lcd_src_game && lcd_render_busy);
-  if (may_make && lcd_next_y < 0 && lcd_y < LCD_H) {   /* nothing made yet: make the next band */
+  /* a game band once the rows it reads are drawn (lcd_rows_ready) */
+  auto may_make = [](int y) -> bool {
+    if (!lcd_src_game || y >= LCD_H) return true;
+    const int last = (y + LCD_BAND - 1 < LCD_H) ? y + LCD_BAND - 1 : LCD_H - 1;
+    const Tap t = wide_rows[last];
+    return t.a + (t.w1 ? 2 : 1) <= lcd_rows_ready;
+  };
+  if (may_make(lcd_y) && lcd_next_y < 0 && lcd_y < LCD_H) {   /* nothing made yet: make the next band */
     lcd_make(lcd_buf, lcd_y);
     lcd_next_y = lcd_y;
     lcd_y += LCD_BAND;
@@ -2014,7 +2028,7 @@ static bool PICO_HOT_RAM(lcd_step)(void) {
     else                 tft.pushImage(px, lcd_next_y, pw, LCD_BAND, lcd_bands[lcd_buf]);
     lcd_buf ^= 1;
     lcd_next_y = -1;
-    if (may_make && lcd_y < LCD_H) {        /* the one after, while that one goes out */
+    if (lcd_y < LCD_H && may_make(lcd_y)) { /* the one after, while that one goes out */
       lcd_make(lcd_buf, lcd_y);
       lcd_next_y = lcd_y;
       lcd_y += LCD_BAND;
@@ -2288,9 +2302,17 @@ static void xl_lcd_to_game(void) {
  * firmware's timing clean (bench 2026-12-12); in a game the LCD's SPI runs
  * at 120 MHz all the time, its clock on GPIO 10 next to the HSTX pins 12-19.) */
 static void xl_lcd_frame_done(void) {
-  static uint32_t n = 0;
   lcd_render_busy = false;
-  if (!xl_lcd_game_on) return;
+  lcd_rows_ready = GAME_H;
+  /* (the LCD's frame now starts with the render: xl_lcd_render_start) */
+}
+/* video_hdmi_wait_vblank, the render about to start: none of its rows drawn;
+ * an LCD frame with it every XL_LCD_FRAME_DIV-th (else, the last still
+ * going, skipped) */
+static void xl_lcd_render_start(void) {
+  static uint32_t n = 0;
+  lcd_rows_ready = 0;
+  if (!hdmi_game || !xl_lcd_game_on) return;
   if (++n % XL_LCD_FRAME_DIV) return;
   if (lcd_y < 0 && !lcd_game_due) lcd_game_due = true;
   else lcd_skipped++;
@@ -2445,6 +2467,13 @@ void Video::write(uint16_t *colors, uint32_t len) {
   memcpy(&frame_buf[cur_row * GAME_W], colors, (size_t)rows * GAME_W * 2);
 
   cur_row += rows;
+#ifdef PICO_DUO_XL
+  /* the LCD follows the render: rows drawn so far, then its next band(s) */
+  if (hdmi_game && xl_lcd_game_on && cur_row < GAME_H) {
+    lcd_rows_ready = cur_row;
+    lcd_step();
+  }
+#endif
   if (cur_row >= GAME_H) {
 #if defined(PICO_HDMI)
     /* nothing to push: the HDMI lines are read from frame_buf as they go out */
