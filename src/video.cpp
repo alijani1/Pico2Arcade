@@ -66,6 +66,10 @@ static bool lcd_step(void);
 static volatile bool lcd_worked = false;           /* lcd_step made a band this time */
 static Video *volatile xl_stats_video = nullptr;   /* Video::write: the once-a-second numbers are due */
 static void xl_wait_extras(void);
+static uint32_t lcd_step_max = 0;                  /* video_hdmi_wait_vblank: the longest LCD step, us */
+#ifndef XL_LCD_GUARD_US
+#define XL_LCD_GUARD_US 300
+#endif
 extern "C" bool pico_input_xl_held(int bit);           /* pico_input.cpp: an expander button down */
 #endif
 
@@ -913,13 +917,25 @@ int video_hdmi_wait_vblank(void) {
 #ifdef PICO_DUO_XL
   xl_wait_extras();                             /* the once-a-second numbers: here, after update_screen */
 #endif
+#ifdef PICO_DUO_XL
+  /* The LCD's work stops XL_LCD_GUARD_US + its longest step before the next
+   * frame is due (bench 2026-12-12: unguarded, a band made at the end of the
+   * wait started the render 22 lines late - core 0 rewrote the top of
+   * frame_buf while HDMI already showed it: tearing near the top). */
+  static uint32_t frame_at = 0, frame_us = 16667;
+#endif
   while ((f = hdmi.get_frame_count()) == last && time_us_32() - t0 < 50000) {
     hdmi_audio_feed();                          /* (HDMI sound: keep its queue topped up meanwhile) */
 #ifdef PICO_DUO_XL
-    if (hdmi_game) {                            /* the LCD's frame in this idle time (lcd_step) */
-      lcd_worked = false;
+    if (hdmi_game && time_us_32() - frame_at + lcd_step_max + XL_LCD_GUARD_US < frame_us) {
+      lcd_worked = false;                       /* the LCD's frame in this idle time (lcd_step) */
+      const uint32_t s0 = time_us_32();
       lcd_step();
-      if (lcd_worked) continue;                 /* (more to make: no sleep) */
+      if (lcd_worked) {
+        const uint32_t d = time_us_32() - s0;
+        if (d > lcd_step_max && d < 4000) lcd_step_max = d;   /* (4 ms+: interrupted - not the step's own) */
+        continue;                               /* (more to make: no sleep) */
+      }
     }
 #endif
     __wfe();
@@ -927,6 +943,11 @@ int video_hdmi_wait_vblank(void) {
   const uint32_t gone = last ? f - last : 1;
   last = f;
 #ifdef PICO_DUO_XL
+  {
+    const uint32_t now = time_us_32(), d = now - frame_at;
+    if (gone == 1 && d > 12000 && d < 22000) frame_us = d;   /* (the mode's frame time, as measured) */
+    frame_at = now;
+  }
   lcd_render_busy = true;                        /* the render starts: the LCD's timer waits (xl_lcd_tick) */
 #endif
   return gone > 4 ? 4 : (int)gone;               /* (a long stall: not a burst of frames) */
@@ -2306,9 +2327,10 @@ void Video::fps_stats_tick(void) {
                (unsigned long)a_cb_max, (unsigned long)a_lcd, (unsigned long)a_skip, (unsigned long)(a_xip_max / 1000));
 #ifdef A8_HDMI_AUDIO
       snprintf(l2, sizeof l2, "[xl] %6lu ms  10 s: overlap %lu of %lu renders, core 1 busy %lu us at most, render start line %lu at most; "
-               "HDMI sound feed: longest wait %lu us, queue low %lu, %lu short; last print %lu us\n",
+               "HDMI sound feed: longest wait %lu us, queue low %lu, %lu short; last print %lu us; LCD step %lu us at most, SPI1 %lu Hz\n",
                (unsigned long)now, (unsigned long)a_ov, (unsigned long)a_n, (unsigned long)a_busy, (unsigned long)a_late,
-               (unsigned long)a_gap, (unsigned long)a_qlow, (unsigned long)a_short, (unsigned long)xl_stats_us);
+               (unsigned long)a_gap, (unsigned long)a_qlow, (unsigned long)a_short, (unsigned long)xl_stats_us,
+               (unsigned long)lcd_step_max, (unsigned long)spi_get_baudrate(spi1));
 #else
       snprintf(l2, sizeof l2, "[xl] %6lu ms  10 s: overlap %lu of %lu renders, core 1 busy %lu us at most, render start line %lu at most; last print %lu us\n",
                (unsigned long)now, (unsigned long)a_ov, (unsigned long)a_n, (unsigned long)a_busy, (unsigned long)a_late,
