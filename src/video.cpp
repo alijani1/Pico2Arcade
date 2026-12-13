@@ -1549,6 +1549,56 @@ static const uint32_t *PICO_HOT_RAM(spread_row)(const uint16_t *src, int r, int 
   return wide_sp[k];
 }
 
+/* wide65 begin - 186 (6:5), one output row in one pass (bench 2026-12-13:
+ * Smooth took 431 us a 12-row band against Sharp's 118, the LCD 30 frames/s
+ * in Time Pilot). The same output, bit for bit (test/wide65_test.c): equal
+ * pixels mix to themselves (weights sum to 16, the +8 rounding never carries),
+ * so those are copied - most of a game picture is flat (sky, ground, black) -
+ * and a flat group of 6 sources, same in both rows, gives 5 copies of it.
+ * s1: the second source row, nullptr for a pure row. */
+static inline __attribute__((always_inline)) uint32_t v65(const uint16_t *s0, const uint16_t *s1, int x, uint32_t yw0, uint32_t yw1) {
+  const uint16_t p = s0[x];
+  if (!s1 || p == s1[x]) return spread565(p);
+  return mix16(spread565(p), spread565(s1[x]), yw0, yw1) & SPREAD_M;
+}
+static inline __attribute__((always_inline)) uint16_t h65(uint32_t q0, uint32_t q1, uint32_t a, uint32_t b) {
+  return q0 == q1 ? pack565(q0) : pack565(mix16(q0, q1, a, b));
+}
+static void PICO_HOT_RAM(wide_row_65)(const uint16_t *s0, const uint16_t *s1, uint32_t yw0, uint32_t yw1,
+                                      uint16_t *out, const Tap *cols, int w) {
+  const uint32_t a0 = cols[0].w0, b0 = cols[0].w1, a1 = cols[1].w0, b1 = cols[1].w1,
+                 a2 = cols[2].w0, b2 = cols[2].w1, a3 = cols[3].w0, b3 = cols[3].w1,
+                 a4 = cols[4].w0, b4 = cols[4].w1;
+  uint16_t *o = out;
+  int g = 0;
+  for (; g + 6 < GAME_W; g += 6, o += 5) {
+    const uint32_t *r0 = (const uint32_t *)(s0 + g);         /* (rows and groups: 4-byte aligned) */
+    const uint32_t A = r0[0];
+    if (A == r0[1] && A == r0[2] && (A >> 16) == (A & 0xFFFFu)) {
+      const uint32_t *r1 = s1 ? (const uint32_t *)(s1 + g) : r0;
+      if (r1[0] == A && r1[1] == A && r1[2] == A) {
+        const uint16_t p = (uint16_t)A;
+        o[0] = p; o[1] = p; o[2] = p; o[3] = p; o[4] = p;
+        continue;
+      }
+    }
+    const uint32_t q0 = v65(s0, s1, g, yw0, yw1), q1 = v65(s0, s1, g + 1, yw0, yw1),
+                   q2 = v65(s0, s1, g + 2, yw0, yw1), q3 = v65(s0, s1, g + 3, yw0, yw1),
+                   q4 = v65(s0, s1, g + 4, yw0, yw1), q5 = v65(s0, s1, g + 5, yw0, yw1);
+    o[0] = h65(q0, q1, a0, b0);
+    o[1] = h65(q1, q2, a1, b1);
+    o[2] = h65(q2, q3, a2, b2);
+    o[3] = h65(q3, q4, a3, b3);
+    o[4] = h65(q4, q5, a4, b4);
+  }
+  for (int ox = (int)(o - out); ox < w; ox++) {              /* the tail */
+    const Tap tx = cols[ox];
+    const uint32_t q = v65(s0, s1, tx.a, yw0, yw1);
+    out[ox] = tx.w1 ? h65(q, v65(s0, s1, tx.a + 1, yw0, yw1), tx.w0, tx.w1) : pack565(q);
+  }
+}
+/* wide65 end */
+
 static void PICO_HOT_RAM(wide_scale_rows)(const uint16_t *src, uint16_t *dst, int oy0, int oy1) {
   static uint32_t vrow[GAME_W];
   for (int oy = oy0; oy < oy1; oy++) {
@@ -1573,6 +1623,11 @@ static void PICO_HOT_RAM(wide_scale_rows)(const uint16_t *src, uint16_t *dst, in
       continue;
     }
     if (wide_cols_65) {                                      /* 186: 5 outputs from each 6 */
+#ifndef WIDE65_OLD
+      const uint16_t *s0 = src + (size_t)ty.a * GAME_W;
+      wide_row_65(s0, ty.w1 ? s0 + GAME_W : nullptr, ty.w0, ty.w1, out, wide_cols, wide_w);
+      continue;
+#endif
       const uint32_t *v;
       if (ty.w1) {
         const uint16_t *s0 = src + (size_t)ty.a * GAME_W, *s1 = s0 + GAME_W;
