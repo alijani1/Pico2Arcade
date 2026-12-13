@@ -1420,6 +1420,11 @@ struct Tap { uint16_t a; uint8_t w0, w1; };
 static Tap wide_cols[WIDE_MAXW], wide_rows[LANDSCAPE_H];
 static int wide_w = 186, wide_built_mode = -1, wide_built_step = -1;
 static bool wide_cols_identity = false;                     /* 224: column i = source i */
+/* (Faster LCD scaling, bench 2026-12-13: ~75 cycles a pixel, the Duo XL's LCD
+ * got 8 frames/s in Both. wide_ca: each column's source, wide_cols_pure: no
+ * column blends (Drop, or Sharp at some widths), wide_cols_65: 186's 6:5) */
+static uint8_t wide_ca[WIDE_MAXW];
+static bool wide_cols_pure = false, wide_cols_65 = false;
 #ifndef PICO_DUO_XL   /* (Duo XL: lcd_bands, no static RAM) */
 static uint16_t wide_band[2][WIDE_BAND * WIDE_MAXW];         /* DMA double buffer */
 #endif
@@ -1446,6 +1451,16 @@ static void wide_build(int mode, int step) {
   if (step & 1) build_taps(wide_rows, LANDSCAPE_H, 1, 1, (GAME_H - LANDSCAPE_H) / 2, GAME_H, mode);  /* crop */
   else          build_taps(wide_rows, LANDSCAPE_H, 6, 5, 0, GAME_H, mode);
   wide_cols_identity = (wide_w == GAME_W);
+  wide_cols_pure = true;
+  for (int i = 0; i < wide_w; i++) {
+    wide_ca[i] = (uint8_t)wide_cols[i].a;
+    if (wide_cols[i].w1) wide_cols_pure = false;
+  }
+  /* 186 (6:5): the taps repeat every 5 outputs, 6 sources on (wide_scale_rows) */
+  wide_cols_65 = (wide_w == 186);
+  for (int k = 0; k < 5; k++)
+    if (wide_cols[k].a != k || wide_cols[k + 5].a != 6 + k ||
+        wide_cols[k + 5].w0 != wide_cols[k].w0) wide_cols_65 = false;
   wide_built_mode = mode; wide_built_step = step;
 }
 
@@ -1470,6 +1485,49 @@ static void PICO_HOT_RAM(wide_scale_rows)(const uint16_t *src, uint16_t *dst, in
     uint16_t *out = dst + (size_t)(oy - oy0) * wide_w;
     if (!ty.w1 && wide_cols_identity) {                       /* a pure row at 224: copy */
       memcpy(out, src + (size_t)ty.a * GAME_W, GAME_W * 2);
+      continue;
+    }
+    /* the fast ways (the original below them, for the rest) */
+    if (!ty.w1 && wide_cols_pure) {                          /* a pure row, pure columns: pick */
+      const uint16_t *s = src + (size_t)ty.a * GAME_W;
+      for (int ox = 0; ox < wide_w; ox++) out[ox] = s[wide_ca[ox]];
+      continue;
+    }
+    if (wide_cols_pure) {                                    /* a blended row, pure columns */
+      const uint16_t *s0 = src + (size_t)ty.a * GAME_W, *s1 = s0 + GAME_W;
+      for (int ox = 0; ox < wide_w; ox++) {
+        const int a = wide_ca[ox];
+        out[ox] = pack565(mix16(spread565(s0[a]), spread565(s1[a]), ty.w0, ty.w1));
+      }
+      continue;
+    }
+    if (wide_cols_65) {                                      /* 186: 5 outputs from each 6 */
+      const uint32_t *v;
+      if (ty.w1) {
+        const uint16_t *s0 = src + (size_t)ty.a * GAME_W, *s1 = s0 + GAME_W;
+        for (int x = 0; x < GAME_W; x++) vrow[x] = mix16(spread565(s0[x]), spread565(s1[x]), ty.w0, ty.w1) & SPREAD_M;
+      } else {
+        const uint16_t *s0 = src + (size_t)ty.a * GAME_W;
+        for (int x = 0; x < GAME_W; x++) vrow[x] = spread565(s0[x]);
+      }
+      v = vrow;
+      const uint32_t a0 = wide_cols[0].w0, b0 = wide_cols[0].w1, a1 = wide_cols[1].w0, b1 = wide_cols[1].w1,
+                     a2 = wide_cols[2].w0, b2 = wide_cols[2].w1, a3 = wide_cols[3].w0, b3 = wide_cols[3].w1,
+                     a4 = wide_cols[4].w0, b4 = wide_cols[4].w1;
+      uint16_t *o = out;
+      int g = 0;
+      for (; g + 6 < GAME_W; g += 6, o += 5) {
+        const uint32_t *q = v + g;
+        o[0] = pack565(mix16(q[0], q[1], a0, b0));
+        o[1] = pack565(mix16(q[1], q[2], a1, b1));
+        o[2] = pack565(mix16(q[2], q[3], a2, b2));
+        o[3] = pack565(mix16(q[3], q[4], a3, b3));
+        o[4] = pack565(mix16(q[4], q[5], a4, b4));
+      }
+      for (int ox = (int)(o - out); ox < wide_w; ox++) {     /* the tail */
+        const Tap tx = wide_cols[ox];
+        out[ox] = tx.w1 ? pack565(mix16(v[tx.a], v[tx.a + 1], tx.w0, tx.w1)) : pack565(v[tx.a]);
+      }
       continue;
     }
     const uint32_t *v = spread_row(src, ty.a, -1);
@@ -1859,9 +1917,18 @@ static void PICO_HOT_RAM(lcd_make_game)(uint16_t *buf, int y0, int k) {
   }
 }
 
+/* (diagnosis: a game band's making time - max and sum over the 10 s line) */
+static uint32_t lcd_mk_max = 0, lcd_mk_sum = 0, lcd_mk_n = 0;
 static void PICO_HOT_RAM(lcd_make)(int k, int y0) {
   lcd_worked = true;
-  if (lcd_src_game) lcd_make_game(lcd_bands[k], y0, k);
+  if (lcd_src_game) {
+    const uint32_t t0 = time_us_32();
+    lcd_make_game(lcd_bands[k], y0, k);
+    const uint32_t d = time_us_32() - t0;
+    if (d > lcd_mk_max) lcd_mk_max = d;
+    lcd_mk_sum += d;
+    lcd_mk_n++;
+  }
   else              lcd_make_canvas(lcd_bands[k], y0, canvas8, k);
 }
 
@@ -2578,11 +2645,16 @@ void Video::fps_stats_tick(void) {
                (unsigned long)now, (unsigned long)a_ov, (unsigned long)a_n, (unsigned long)a_busy, (unsigned long)a_late,
                (unsigned long)xl_stats_us);
 #endif
-      char l3[200];
+      char l3[300];
+      /* an LCD band: made (CPU) vs sent (its pixels x 16 bits / SPI1) */
+      const uint32_t spi_hz = spi_get_baudrate(spi1);
+      const uint32_t send_us = spi_hz ? (uint32_t)((uint64_t)LCD_BAND * wide_w * 16 * 1000000ull / spi_hz) : 0;
       snprintf(l3, sizeof l3, "[xl] %6lu ms  10 s: render parts, us/frame at most: line IRQ in it %lu; "
-               "Xevious ground %lu, sprites %lu, text %lu\n",
+               "Xevious ground %lu, sprites %lu, text %lu; LCD band (%d x %d): made in %lu us (at most %lu), sent in %lu us\n",
                (unsigned long)now, (unsigned long)a_rp[0], (unsigned long)a_rp[1], (unsigned long)a_rp[2],
-               (unsigned long)a_rp[3]);
+               (unsigned long)a_rp[3], wide_w, LCD_BAND, (unsigned long)(lcd_mk_n ? lcd_mk_sum / lcd_mk_n : 0),
+               (unsigned long)lcd_mk_max, (unsigned long)send_us);
+      lcd_mk_max = lcd_mk_sum = lcd_mk_n = 0;
       Serial.print(l1);
       Serial.print(l2);
       Serial.print(l3);
