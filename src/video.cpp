@@ -1819,7 +1819,9 @@ extern SPIClassRP2040 spi;                  /* TFT_eSPI's SPI1 object (TFT_eSPI_
 #define XL_TFT_ROTATION 1                   /* landscape, as the adapter's */
 #endif
 #ifndef XL_LCD_FRAME_DIV
-#define XL_LCD_FRAME_DIV 2                  /* a game frame to the LCD every 2nd HDMI frame */
+#define XL_LCD_FRAME_DIV 1                  /* a game frame to the LCD every HDMI frame (was 2; since the LCD
+                                             * follows the render - bench 2026-12-13: LCD alone 60 frames/s,
+                                             * Both 52-55: its 60 MHz SPI needs 12 ms for a frame) */
 #endif
 #ifndef XL_LCD_AGAIN_MS
 #define XL_LCD_AGAIN_MS 1200                /* the second LCD init, after the USB-A start-up */
