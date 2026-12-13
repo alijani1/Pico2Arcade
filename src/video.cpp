@@ -250,9 +250,13 @@ void video_xl_render_start(void) {
 /* (A test: -DXL_HSTX_DRIVE_MA=8 / 12 and -DXL_HSTX_SLEW_FAST=1 - the HSTX
  * pads (GPIO 12-19) stronger than dvhstx's 4 mA, slow slew. The stream never
  * restarts when the display loses sync in games (60 HDMI frames every
- * second, bench 2026-12-12): the link itself may be marginal on this board.) */
+ * second, bench 2026-12-12): the link itself may be marginal on this board.)
+ * Default 8 mA, slow slew since 2026-12-13: bench, 5 m cable - at 4 mA the TV
+ * lost the picture several times a game, at 8 mA and at 12 mA + fast slew
+ * about once (no late line interrupts, the FIFO never empty: the link); 8 mA
+ * slow, the gentler edges of the two (less noise). */
 #ifndef XL_HSTX_DRIVE_MA
-#define XL_HSTX_DRIVE_MA 4
+#define XL_HSTX_DRIVE_MA 8
 #endif
 #ifndef XL_HSTX_SLEW_FAST
 #define XL_HSTX_SLEW_FAST 0
