@@ -811,8 +811,6 @@ int video_hdmi_wait_vblank(void);    /* video.cpp: the HDMI frames gone by */
 int video_hdmi_emu_frames(int vblanks);   /* video.cpp */
 extern "C" uint32_t __pico_notify_pending(void);   /* pico_freertos_stubs.c */
 unsigned short *video_hdmi_strip(int row);   /* video.cpp: tile row row (8 lines) of its frame buffer, or null */
-bool video_hdmi_strip_wait_begin(void);      /* video.cpp: rendering behind the beam (Xevious); false: not now */
-void video_hdmi_strip_wait(int row);
 #endif
 #ifdef PICO_HDMI
 /* HDMI: let the emulator run the next game frame(s) (update_screen).
@@ -963,16 +961,8 @@ XEVIOUS_END
    * picture is up (video_hdmi_strip; render_line keeps ahead of the beam):
    * no 3.5 KB copy per strip; before that, into the strip buffer as ever */
   static unsigned short *const strip_buf = frame_buffer;
-  /* Xevious: behind the beam (its render takes about a frame - torn ahead
-   * of it, bench 2026-12-13; video_hdmi_strip_wait) */
-  bool behind_beam = false;
-#ifdef ENABLE_XEVIOUS
-  behind_beam = MACHINE_IS_XEVIOUS;
-#endif
-  if (behind_beam) behind_beam = video_hdmi_strip_wait_begin();
   for(int c=0;c<36;c+=6) {
     for(int k=0;k<6;k++) {
-      if (behind_beam) video_hdmi_strip_wait(c+k);
       unsigned short *in_place = video_hdmi_strip(c+k);
       frame_buffer = in_place ? in_place : strip_buf;
       render_line(c+k); tft.write(frame_buffer, 224*8);
