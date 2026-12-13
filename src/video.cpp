@@ -2612,6 +2612,9 @@ static void push_landscape_wide(void) {
 static bool lw_stream_ok = true, lw_streaming = false;
 static int lw_y0 = -1, lw_b = 0;
 static uint32_t lw_late = 0, lw_frames = 0, lw_core0_max = 0, lw_late_s = 0;
+/* the FPS box's line 'C0' (core 0's longest frame, last second) or, once off,
+ * 'OFF' (its longest in the 120 frames that turned it off) - no USB needed */
+static uint32_t lw_core0_last = 0, lw_off_us = 0;
 extern "C" bool video_lcd_stream_on(void) { return is_landscape_locked && lw_stream_ok && tft.DMA_Enabled; }
 extern "C" void video_lcd_stream_begin(void) { lw_streaming = true; }
 /* galagino.cpp, after each streamed frame: core 0's time for it (render,
@@ -2622,6 +2625,7 @@ extern "C" void video_lcd_stream_late(uint32_t core0_us, bool late) {
   if (++lw_frames < 120) return;
   if (lw_late > 30) {
     lw_stream_ok = false;
+    lw_off_us = lw_core0_max;
     Serial.printf("[video] LCD streaming off for this game: %lu of 120 frames late (core 0 %lu us at most) - half rate\n",
                   (unsigned long)lw_late, (unsigned long)lw_core0_max);
   }
@@ -2792,7 +2796,7 @@ static void draw_fps_overlay(float scr_fps, float emu_fps, float emu_ms) {
       return;
     }
 #endif
-    tft.fillRect(0, 0, w + 2, 70, TFT_BLACK);
+    tft.fillRect(0, 0, w + 2, 80, TFT_BLACK);
     tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
     tft.setCursor(x, 2);   tft.printf("SCR %4.1f", scr_fps);
     tft.setCursor(x, 12);  tft.printf("EMU %4.1f", emu_fps);
@@ -2802,6 +2806,11 @@ static void draw_fps_overlay(float scr_fps, float emu_fps, float emu_ms) {
     tft.setCursor(x, 46);  tft.printf("%4.0f%%", load);
     tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
     tft.setCursor(x, 60);  tft.printf("HS %c %u", g_hs_state, g_hs_saves);
+#ifdef LCD_STREAM
+    tft.setCursor(x, 70);                    /* core 0's frame (of 16.7 ms): streaming / turned off */
+    if (lw_stream_ok) tft.printf("C0 %4.1f", lw_core0_last / 1000.0f);
+    else              tft.printf("OFF%4.1f", lw_off_us / 1000.0f);
+#endif
     return;
   }
 #endif
@@ -2950,6 +2959,7 @@ void Video::fps_stats_tick(void) {
   if (lw_stream_ok && is_landscape_locked) {
     Serial.printf("[video] LCD streaming: core 0 %lu us a frame at most (of 16667), %lu late\n",
                   (unsigned long)lw_core0_max, (unsigned long)lw_late_s);
+    lw_core0_last = lw_core0_max;
     lw_core0_max = 0;
     lw_late_s = 0;
   }
