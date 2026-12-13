@@ -96,6 +96,10 @@ extern "C" void video_hdmi_audio_poll(void);       /* video.cpp: the HDMI sound 
 #  define INGAME_WIDTH_TAP 1
 extern "C" volatile int g_stretch;   /* video.cpp: landscape width index */
 #endif
+#ifdef PICO_DUO_XL
+#  define INGAME_WIDTH_TAP 1         /* (its own steps: video_xl_width_tap - HDMI's 8, the LCD's 4) */
+extern "C" void video_xl_width_tap(void);
+#endif
 /* Set by pico_menu once a game is armed (defined in pico_core1.cpp). */
 extern volatile int g_menu_done;
 
@@ -834,7 +838,11 @@ extern "C" unsigned char PICO_HOT_RAM(buttons_get)(void) {
             /* In a game, landscape: a tap steps the width 62 -> 62 crop -> 75 -> ... -> 160 crop
              * (Quad / Duo 5200: 186 ... 320 crop); the
              * video side picks it up next frame and saves it (video.cpp). */
+#ifdef PICO_DUO_XL
+            if (g_menu_done) video_xl_width_tap();      /* (landscape always: HDMI and its LCD) */
+#else
             if (g_menu_done && g_landscape_mode) g_stretch = (g_stretch + 1) % 8;
+#endif
 #endif
         }
     }

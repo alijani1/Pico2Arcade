@@ -2321,6 +2321,14 @@ static void xl_hdmi_pins(bool on) {
   xl_hdmi_pins_on = on;
   for (int i = 12; i <= 19; i++) gpio_set_function(i, on ? GPIO_FUNC_HSTX : GPIO_FUNC_NULL);
 }
+/* pico_input.cpp, a MENU tap in a game: the next Width (2026-12-13, as the
+ * Quad's tap). LCD only: the LCD's next of 186 / 224 / 268 / 320 (it takes
+ * the even steps: g_stretch & 6); HDMI or Both: the next of HDMI's 8 (the
+ * LCD, in Both, every 2nd). Applied and saved by hdmi_frame_start. */
+extern "C" void video_xl_width_tap(void) {
+  const int s = (g_stretch >= 0 && g_stretch < 8) ? g_stretch : 0;
+  g_stretch = xl_hdmi_pins_on ? (s + 1) % 8 : ((s & 6) + 2) % 8;
+}
 static void xl_game_screen_apply(void) {
   const int gs = (g_xl_game_screen >= 0 && g_xl_game_screen <= 3) ? g_xl_game_screen : 0;
   lcd_step_max = 0;                          /* (measured again: the steps' cost changes with the mode) */
