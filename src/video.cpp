@@ -2062,9 +2062,21 @@ static void xl_lcd_hdmi_note(void) {
  * costs ~0.1 ms) - plugged in = HDMI only, unplugged = the LCD. A change
  * waits for the LCD's frame going out. */
 static const char *const XL_GS_NAMES[4] = { "Auto", "HDMI", "LCD", "Both" };
+/* HDMI's pins (GPIO 12-19) to the HSTX or off (high-Z): LCD only (or Auto
+ * with no TV) = no HDMI signal at all, so the LCD's 120 MHz SPI garbles no
+ * picture on a TV still connected (bench 2026-12-13). The HSTX, its DMA and
+ * the line interrupt keep running: the game is paced by its frames
+ * (video_hdmi_wait_vblank) and renders into its frame buffer. */
+static bool xl_hdmi_pins_on = true;
+static void xl_hdmi_pins(bool on) {
+  if (on == xl_hdmi_pins_on) return;
+  xl_hdmi_pins_on = on;
+  for (int i = 12; i <= 19; i++) gpio_set_function(i, on ? GPIO_FUNC_HSTX : GPIO_FUNC_NULL);
+}
 static void xl_game_screen_apply(void) {
   const int gs = (g_xl_game_screen >= 0 && g_xl_game_screen <= 3) ? g_xl_game_screen : 0;
   const bool hdmi_only = gs == 1 || (gs == 0 && xl_tv_seen);
+  xl_hdmi_pins(gs != 2 && !(gs == 0 && !xl_tv_seen));
   if (hdmi_only) {
     xl_lcd_game_on = false;
     lcd_game_due = false;
@@ -2129,6 +2141,7 @@ static void xl_lcd_to_game(void) {
     const bool hdmi_only = gs == 1 || (gs == 0 && tv);
     xl_lcd_game_on = b && !hdmi_only;
     xl_tv_seen = tv;
+    xl_hdmi_pins(!b || !(gs == 2 || (gs == 0 && !tv)));   /* (no LCD buffers: HDMI stays) */
     if (lcd_up && (gs == 3 || hdmi_only)) spi_set_baudrate(spi1, XL_LCD_BOTH_HZ);
     if (lcd_up && hdmi_only) xl_lcd_hdmi_note();   /* (the panel idle: lcd_wait_idle above) */
     Serial.printf("[video] Game screen %s%s: %s, SPI1 %lu Hz\n", GS[gs],
