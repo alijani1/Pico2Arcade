@@ -868,6 +868,14 @@ static void __no_inline_not_in_flash_func(hdmi_audio_feed)(void) {
     if (lvl < ha_level_min) ha_level_min = lvl;
   }
 #endif
+#if defined(PICO_DUO_XL) && XL_HDMI_SILENT_AUDIO
+  /* -DXL_HDMI_SILENT_AUDIO=1, a split test (blank-outs with HDMI sound, none
+   * without it - bench 2026-12-13): the data islands, the ACR and the
+   * InfoFrames as ever, but no game samples queued - every audio packet the
+   * driver's own silent one. Blanks here: the islands / their timing; none:
+   * the sample packets we make. */
+  return;
+#endif
   const int rate = pico_audio_hdmi_rate();
   if (rate <= 0) return;
   const uint32_t step = (uint32_t)(((uint64_t)rate << 16) / HDMI_AUDIO_RATE);
