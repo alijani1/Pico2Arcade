@@ -1053,6 +1053,11 @@ extern "C" int video_hdmi_height(int step) { return hdmi_height(step); }   /* (z
 extern "C" volatile int g_show_fps;                     /* pico_config.cpp: the Show FPS row */
 static TFT_eSprite ov_spr(&tft);                        /* 16-bit, OV_W x OV_H (heap, 5.5 KB) */
 static float ov_fps = 0, ov_load = 0;
+/* (bench 2026-12-13: the box showed the game's fps only - also the new
+ * pictures on HDMI a second (a render that runs over shows a frame twice)
+ * and, on the Duo XL with the LCD on, the LCD's frames: "G60 H60 L55") */
+static float ov_scr = 0;
+static int ov_lfps = -1;                           /* the LCD's frames/s, -1: not shown */
 static bool ov_have_fps = false;
 static uint32_t cfg_save_at = 0;                        /* save Scale / Width then (0: nothing to) */
 static const char *const SCALE_NAMES[3] = { "Smooth", "Sharp", "Drop" };
@@ -1084,7 +1089,10 @@ static void hdmi_overlay_draw(void) {
   int y = 2;
   if (g_show_fps && ov_have_fps) {
     ov_spr.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-    ov_spr.setCursor(2, y); ov_spr.printf("%4.1f fps", ov_fps); y += 10;
+    ov_spr.setCursor(2, y);
+    if (ov_lfps >= 0) ov_spr.printf("G%.0f H%.0f L%d", ov_fps, ov_scr, ov_lfps);
+    else              ov_spr.printf("G%.0f H%.0f", ov_fps, ov_scr);
+    y += 10;
     ov_spr.setTextColor(ov_load < 80.0f ? TFT_GREEN : ov_load < 95.0f ? TFT_YELLOW : TFT_RED, TFT_BLACK);
     ov_spr.setCursor(2, y); ov_spr.printf("CPU %3.0f%%", ov_load); y += 10;
   }
@@ -1124,10 +1132,23 @@ static void hdmi_overlay_draw(void) {
 
 /* Once a second (fps_stats_tick): the numbers, if Show FPS is on. */
 static void hdmi_overlay_fps(float scr_fps, float emu_fps, float load) {
-  (void)scr_fps;
+  ov_scr = scr_fps;
   ov_fps = emu_fps;
   ov_load = load;
   ov_have_fps = true;
+#ifdef PICO_DUO_XL
+  /* the LCD's own frames shown in the last second (in Both / LCD fewer than
+   * the game's when it can't keep up) */
+  uint32_t lfps;
+  {
+    static uint32_t lf_last = 0, lf_at = 0;
+    const uint32_t lf = xl_lcd_frames_now(), lt = millis();
+    lfps = (lf_at && lt != lf_at) ? (lf - lf_last) * 1000u / (lt - lf_at) : 0;
+    lf_last = lf;
+    lf_at = lt;
+    ov_lfps = (hdmi_game && xl_lcd_game_on) ? (int)lfps : -1;
+  }
+#endif
   if (ov_show && g_show_fps) hdmi_overlay_draw();
 #ifdef PICO_DUO_XL
   {
@@ -1141,13 +1162,6 @@ static void hdmi_overlay_fps(float scr_fps, float emu_fps, float load) {
         s.setTextSize(1);
         s.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
         s.setCursor(0, 0);  s.printf("%.0f", emu_fps);
-        /* the LCD's own frames shown in the last second (in Both / LCD, far
-         * fewer than the game's when it can't keep up) */
-        static uint32_t lf_last = 0, lf_at = 0;
-        const uint32_t lf = xl_lcd_frames_now(), lt = millis();
-        const uint32_t lfps = (lf_at && lt != lf_at) ? (lf - lf_last) * 1000u / (lt - lf_at) : 0;
-        lf_last = lf;
-        lf_at = lt;
         s.setTextColor(lfps >= 30 ? TFT_LIGHTGREY : TFT_YELLOW, TFT_BLACK);
         s.setCursor(0, 10); s.printf("L%lu", (unsigned long)lfps);
         s.setTextColor(load < 80.0f ? TFT_GREEN : load < 95.0f ? TFT_YELLOW : TFT_RED, TFT_BLACK);
@@ -2256,7 +2270,12 @@ static void xl_tv_watch(void) {
     const bool tv = pico_input_xl_tv_present();
     if (tv != xl_tv_seen) { xl_tv_seen = tv; pending = true; }
   }
-  if (pending && lcd_y < 0) {               /* (an LCD frame going out: next time) */
+  /* an LCD frame going out: sent to its end first (the render is over: all
+   * its rows are drawn) - bench 2026-12-13: waiting for a moment with none
+   * left Yellow seemingly dead, the LCD at 60 frames/s always had one going */
+  if (pending && lcd_y >= 0)
+    for (uint32_t t0 = time_us_32(); lcd_y >= 0 && time_us_32() - t0 < 30000; ) lcd_step();
+  if (pending && lcd_y < 0) {
     pending = false;
     xl_game_screen_apply();
   }
