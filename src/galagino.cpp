@@ -952,6 +952,11 @@ XEVIOUS_END
   extern volatile uint32_t g_hdmi_render_us, g_hdmi_render_n;   /* video.cpp stats line */
   const uint32_t render_t0 = micros();
 #ifdef PICO_DUO_XL
+  extern uint32_t video_hdmi_irq_total(void);
+  extern volatile uint32_t g_rp_irq;
+  const uint32_t render_irq0 = video_hdmi_irq_total();
+#endif
+#ifdef PICO_DUO_XL
   { extern void video_xl_render_start(void); video_xl_render_start(); }   /* (diagnosis: tearing) */
 #endif
   /* each strip drawn straight into the HDMI frame buffer once the game
@@ -975,6 +980,9 @@ XEVIOUS_END
     snd_transmit();
   }
   frame_buffer = strip_buf;
+#ifdef PICO_DUO_XL
+  g_rp_irq += video_hdmi_irq_total() - render_irq0;
+#endif
   g_hdmi_render_us += micros() - render_t0;
   g_hdmi_render_n++;
 #ifdef PICO_USB_HOST

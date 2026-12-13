@@ -465,12 +465,28 @@ static inline void PICO_HOT_RAM(xevious_blit_tilemap_row)(short row, unsigned ch
   }
 }
 
+#ifdef PICO_DUO_XL
+extern volatile uint32_t g_rp_bg, g_rp_spr, g_rp_fg;   /* video.cpp: diagnosis, the render's parts */
+#endif
 static inline void xevious_render_row(short row) {
+#ifdef PICO_DUO_XL
+  const uint32_t t0 = time_us_32();
+#endif
   xevious_blit_tilemap_row(row, 1);           /* ground, opaque */
+#ifdef PICO_DUO_XL
+  const uint32_t t1 = time_us_32();
+#endif
   for(unsigned char s = 0; s < active_sprites; s++)
     if((sprite[s].y < 8 * (row + 1)) && ((sprite[s].y + 16) > 8 * row))
       xevious_blit_sprite(row, s);
+#ifdef PICO_DUO_XL
+  const uint32_t t2 = time_us_32();
+#endif
   xevious_blit_tilemap_row(row, 0);           /* text on top */
+#ifdef PICO_DUO_XL
+  const uint32_t t3 = time_us_32();
+  g_rp_bg += t1 - t0;  g_rp_spr += t2 - t1;  g_rp_fg += t3 - t2;
+#endif
 }
 
 /* ---- 54xx explosions: noise bursts with a falling level and a falling

@@ -386,6 +386,13 @@ static volatile uint32_t hdmi_irq_max = 0;   /* the longest line callback since 
 #endif
 /* core 0's render time per frame (galagino.cpp update_screen), for the same line */
 volatile uint32_t g_hdmi_render_us = 0, g_hdmi_render_n = 0;
+/* (Duo XL diagnosis, why a render is slow: the parts of g_hdmi_render_us over
+ * the same frames - the line interrupt's time in it, waiting for the beam,
+ * and Xevious's layers (xevious_render_row); each line interrupt's time also
+ * counted into hdmi_irq_total, never cleared) */
+volatile uint32_t g_rp_irq = 0, g_rp_wait = 0, g_rp_bg = 0, g_rp_spr = 0, g_rp_fg = 0;
+static volatile uint32_t hdmi_irq_total = 0;
+uint32_t video_hdmi_irq_total(void) { return hdmi_irq_total; }
 
 /* One output line (the driver's interrupt, core 1). */
 static inline __attribute__((always_inline)) void hdmi_line_body(uint32_t active_line, uint32_t *dst);
@@ -393,16 +400,25 @@ static inline __attribute__((always_inline)) void hdmi_line_body(uint32_t active
  * video_hdmi_strip_wait. strip_last_line: the last output line showing a
  * tile row of the game (hdmi_geometry). */
 static volatile uint32_t hdmi_beam = 0;
+#ifdef PICO_DUO_XL
+static volatile bool xl_hdmi_pins_on = true;   /* HDMI's pins to the HSTX (xl_hdmi_pins, the LCD part) */
+#endif
 static uint32_t hdmi_beam_frame = 0;
 static int16_t strip_last_line[GAME_H / 8];
 static void __not_in_flash_func(hdmi_line)(uint32_t v_scanline, uint32_t active_line, uint32_t *dst) {
   (void)v_scanline;
   if (active_line == 0) hdmi_beam_frame++;
   hdmi_beam = (hdmi_beam_frame << 10) | (active_line & 0x3ff);
+#ifdef PICO_DUO_XL
+  /* HDMI off in a game (Game screen LCD): nobody sees the line - no making
+   * it (34 % of core 0, bench 2026-12-13: the LCD had no time left in Xevious) */
+  if (!xl_hdmi_pins_on && hdmi_game) return;
+#endif
   const uint32_t t0 = timer_hw->timerawl;
   hdmi_line_body(active_line, dst);
   const uint32_t dt = timer_hw->timerawl - t0;
   hdmi_irq_us += dt;
+  hdmi_irq_total += dt;
   hdmi_irq_lines++;
 #ifdef PICO_DUO_XL
   if (dt > hdmi_irq_max) hdmi_irq_max = dt;
@@ -1024,9 +1040,13 @@ bool video_hdmi_strip_wait_begin(void) {
    * needs the idle time before the frame (video_hdmi_wait_vblank) */
   if (!xl_hdmi_pins_shown()) return false;
 #endif
-  /* in the blank (past the last line): the next scan is the frame after
-   * this one's; in a scan: that scan is already past the top - the next */
-  strip_wait_frame = (hdmi_beam >> 10) + 1;
+  /* in a scan (the driver counts its frames near the top, bench 2026-12-13:
+   * the next scan's target made every frame two): this scan - rows it has
+   * shown already are drawn at once, the rest after it; in the blank, past
+   * the picture's last line: the next scan */
+  const uint32_t b = hdmi_beam;
+  const int line = (int)(b & 0x3ff);
+  strip_wait_frame = (b >> 10) + (line >= strip_last_line[GAME_H / 8 - 1] ? 1 : 0);
   return true;
 }
 void video_hdmi_strip_wait(int row) {
@@ -1034,6 +1054,7 @@ void video_hdmi_strip_wait(int row) {
   const uint32_t target = (strip_wait_frame << 10) | (uint32_t)strip_last_line[row];
   const uint32_t t0 = time_us_32();
   while ((int32_t)(hdmi_beam - target) <= 0 && time_us_32() - t0 < 25000) tight_loop_contents();
+  g_rp_wait += time_us_32() - t0;
 }
 
 /* (Since: for `vblanks` HDMI frames - more than 1 when the render ran over
@@ -2118,7 +2139,6 @@ static const char *const XL_GS_NAMES[4] = { "Auto", "HDMI", "LCD", "Both" };
  * picture on a TV still connected (bench 2026-12-13). The HSTX, its DMA and
  * the line interrupt keep running: the game is paced by its frames
  * (video_hdmi_wait_vblank) and renders into its frame buffer. */
-static bool xl_hdmi_pins_on = true;
 static void xl_hdmi_pins_reset(void) { xl_hdmi_pins_on = true; }
 static bool xl_hdmi_pins_shown(void) { return xl_hdmi_pins_on; }
 static void xl_hdmi_pins(bool on) {
@@ -2537,8 +2557,14 @@ void Video::fps_stats_tick(void) {
     const uint32_t us = hdmi_irq_us, fr = hdmi.get_frame_count();
     hdmi_irq_us = 0;
     hdmi_irq_lines = 0;
+    const uint32_t rn = g_hdmi_render_n ? g_hdmi_render_n : 1;
     const uint32_t render_us = g_hdmi_render_n ? g_hdmi_render_us / g_hdmi_render_n : 0;
+    const uint32_t rp[5] = { g_rp_irq / rn, g_rp_wait / rn, g_rp_bg / rn, g_rp_spr / rn, g_rp_fg / rn };
+    g_rp_irq = g_rp_wait = g_rp_bg = g_rp_spr = g_rp_fg = 0;
     g_hdmi_render_us = g_hdmi_render_n = 0;
+    static uint32_t a_rp[5];
+    if (secs == 0) for (int i = 0; i < 5; i++) a_rp[i] = 0;
+    for (int i = 0; i < 5; i++) if (rp[i] > a_rp[i]) a_rp[i] = rp[i];
     const uint32_t hf = fr - last_hdmi_frames;
     last_hdmi_frames = fr;
     const uint32_t mx = hdmi_irq_max;
@@ -2584,10 +2610,17 @@ void Video::fps_stats_tick(void) {
                (unsigned long)now, (unsigned long)a_ov, (unsigned long)a_n, (unsigned long)a_busy, (unsigned long)a_late,
                (unsigned long)xl_stats_us);
 #endif
+      char l3[200];
+      snprintf(l3, sizeof l3, "[xl] %6lu ms  10 s: render parts, us/frame at most: line IRQ in it %lu, waiting for the beam %lu; "
+               "Xevious ground %lu, sprites %lu, text %lu\n",
+               (unsigned long)now, (unsigned long)a_rp[0], (unsigned long)a_rp[1], (unsigned long)a_rp[2],
+               (unsigned long)a_rp[3], (unsigned long)a_rp[4]);
       Serial.print(l1);
       Serial.print(l2);
+      Serial.print(l3);
       xl_dbg("%s", l1);
       xl_dbg("%s", l2);
+      xl_dbg("%s", l3);
     }
   }
 #else
