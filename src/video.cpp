@@ -80,6 +80,11 @@ extern "C" bool pico_input_xl_tv_present(void);   /* pico_input.cpp */
 #endif
 static bool xl_lcd_game_on = true;                 /* xl_lcd_to_game: the LCD shows the game */
 static bool xl_tv_seen = false;                    /* Auto: a TV answered last time (xl_tv_watch) */
+/* The LCD's FPS box: two short lines (fps, CPU %), byte-swapped RGB565,
+ * made once a second (hdmi_overlay_fps) - it fits the side bar */
+static const int LCD_OV_W = 24, LCD_OV_H = 18;
+static uint16_t lcd_ov_px[LCD_OV_W * LCD_OV_H];
+static volatile bool lcd_ov_have = false, lcd_ov_dirty = false;
 static uint32_t xl_gs_toast_until = 0;             /* hdmi_overlay_draw: "Screen: X" till then (Yellow) */
 static void xl_tv_watch(void);
 static uint32_t lcd_step_max = 0;                  /* video_hdmi_wait_vblank: the longest LCD step, us */
@@ -1061,7 +1066,7 @@ static void hdmi_overlay_draw(void) {
     static const char *const GS[4] = { "Auto", "HDMI", "LCD", "Both" };
     const int gs = (g_xl_game_screen >= 0 && g_xl_game_screen <= 3) ? g_xl_game_screen : 0;
     ov_spr.setTextColor(TFT_YELLOW, TFT_BLACK);
-    ov_spr.setCursor(2, y); ov_spr.printf("Screen: %s", GS[gs]);
+    ov_spr.setCursor(2, y); ov_spr.print(GS[gs]);                     /* (no "Screen:": cut off, bench 2026-12-13) */
     const uint16_t *src = (const uint16_t *)ov_spr.getPointer();
     uint16_t *back = (ov_front == ov_buf[0]) ? ov_buf[1] : ov_buf[0];
     for (int i = 0; i < OV_W * OV_H; i++) back[i] = __builtin_bswap16(src[i]);
@@ -1096,6 +1101,31 @@ static void hdmi_overlay_fps(float scr_fps, float emu_fps, float load) {
   ov_load = load;
   ov_have_fps = true;
   if (ov_show && g_show_fps) hdmi_overlay_draw();
+#ifdef PICO_DUO_XL
+  {
+    static bool was_on = false;
+    if (g_show_fps) {
+      TFT_eSprite s(&tft);
+      s.setColorDepth(16);
+      if (s.createSprite(LCD_OV_W, LCD_OV_H)) {
+        s.fillSprite(TFT_BLACK);
+        s.setTextFont(1);
+        s.setTextSize(1);
+        s.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+        s.setCursor(0, 0);  s.printf("%.0f", emu_fps);
+        s.setTextColor(load < 80.0f ? TFT_GREEN : load < 95.0f ? TFT_YELLOW : TFT_RED, TFT_BLACK);
+        s.setCursor(0, 10); s.printf("%.0f%%", load);
+        memcpy(lcd_ov_px, s.getPointer(), sizeof(lcd_ov_px));   /* (the sprite's: byte-swapped already) */
+        s.deleteSprite();
+        lcd_ov_have = true;
+        lcd_ov_dirty = true;
+      }
+    } else if (was_on) {
+      lcd_ov_dirty = true;                  /* black again */
+    }
+    was_on = g_show_fps;
+  }
+#endif
 }
 
 /* Each frame's first strip (Video::write, in the vertical blank): a changed
@@ -1751,7 +1781,7 @@ static void PICO_HOT_RAM(lcd_make_canvas)(uint16_t *buf, int y0, const uint8_t *
 
 /* ... or the game: rows y0.. of the scaled picture - lcd_w wide (the picture
  * only), or 320 with black sides (lcd_w = LCD_W, clearing them). */
-static const int LCD_OV_X = 2, LCD_OV_Y = 2;     /* the overlay box on the LCD */
+static const int LCD_OV_X = 1, LCD_OV_Y = 2;     /* the LCD's FPS box (lcd_ov_px), top left */
 static void PICO_HOT_RAM(lcd_make_game)(uint16_t *buf, int y0, int k) {
   const int w = wide_w;
   int x = 0;
@@ -1766,20 +1796,16 @@ static void PICO_HOT_RAM(lcd_make_game)(uint16_t *buf, int y0, int k) {
   }
   for (int r = 0; r < LCD_BAND; r++)
     wide_scale_rows(frame_buf, buf + r * lcd_w + x, y0 + r, y0 + r + 1);
-  /* the overlay box (Show FPS, Scale / Width), as on HDMI but 1 x 1 at the
-   * panel's top left (ov_buf is plain RGB565, the band byte-swapped); gone:
-   * the sides are cleared again (lcd_band_w) */
-  static bool ov_was = false;
-  if (ov_was && !ov_show) lcd_band_w[0] = lcd_band_w[1] = -1;
-  ov_was = ov_show;
-  if (ov_show && y0 < LCD_OV_Y + OV_H) {
-    const uint16_t *ov = ov_front;
+  /* Show FPS on the LCD: the small box (lcd_ov_px) into the band when the
+   * band is the panel's whole width (no side bar wide enough for it - else
+   * lcd_step puts it in the left bar). (Bench 2026-12-13: HDMI's box, Scale /
+   * Width too, copied in here, was cut off, and stayed in the bar after the
+   * first frame - the later bands don't cover the bars.) */
+  if (g_show_fps && lcd_ov_have && lcd_w == LCD_W && y0 < LCD_OV_Y + LCD_OV_H) {
     for (int r = 0; r < LCD_BAND; r++) {
       const int oy = y0 + r - LCD_OV_Y;
-      if (oy < 0 || oy >= OV_H) continue;
-      uint16_t *d = buf + r * lcd_w + LCD_OV_X;
-      const uint16_t *s = ov + oy * OV_W;
-      for (int i = 0; i < OV_W && LCD_OV_X + i < lcd_w; i++) d[i] = __builtin_bswap16(s[i]);
+      if (oy < 0 || oy >= LCD_OV_H) continue;
+      memcpy(buf + r * lcd_w + LCD_OV_X, lcd_ov_px + oy * LCD_OV_W, LCD_OV_W * sizeof(uint16_t));
     }
   }
 }
@@ -1806,6 +1832,19 @@ static bool PICO_HOT_RAM(lcd_step)(void) {
   const bool busy = tft.DMA_Enabled && tft.dmaBusy();
   if (lcd_y < 0) {                          /* no frame going: start one? */
     if (busy || lcd_hold) return true;
+    /* Show FPS in a game: the box in the left side bar, if it fits there
+     * (the bands don't cover the bars) - when new, and black when off */
+    if (hdmi_game && xl_lcd_game_on && lcd_ov_dirty) {
+      lcd_ov_dirty = false;
+      const int bar = (LCD_W - wide_w) / 2;
+      if (bar >= LCD_OV_W + 1) {
+        tft.startWrite();
+        if (g_show_fps && lcd_ov_have) tft.pushImage(LCD_OV_X, LCD_OV_Y, LCD_OV_W, LCD_OV_H, lcd_ov_px);
+        else                           tft.fillRect(LCD_OV_X, LCD_OV_Y, LCD_OV_W, LCD_OV_H, TFT_BLACK);
+        tft.endWrite();
+        return true;
+      }
+    }
     if (lcd_game_due && hdmi_game) {
       if (lcd_render_busy) return true;     /* (due once the render is done - it is, here) */
       lcd_game_due = false;
