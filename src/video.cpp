@@ -1830,10 +1830,16 @@ static void PICO_HOT_RAM(lcd_make_game)(uint16_t *buf, int y0, int k) {
   lcd_push_w[k] = lcd_w;
   if (lcd_w == LCD_W) {
     x = (LCD_W - w) / 2;
-    if (lcd_band_w[k] != w) {
-      for (int i = 0; i < LCD_BAND * LCD_W; i++) buf[i] = 0;
-      lcd_band_w[k] = w;
+    /* the sides black in every band (bench 2026-12-13: cleared only when
+     * the width changed, the FPS box copied into the top bands stayed in
+     * the two band buffers' sides - a stale box every 24 rows down the bar,
+     * in every game) */
+    for (int r = 0; r < LCD_BAND; r++) {
+      uint16_t *d = buf + r * LCD_W;
+      for (int i = 0; i < x; i++) d[i] = 0;
+      for (int i = x + w; i < LCD_W; i++) d[i] = 0;
     }
+    lcd_band_w[k] = w;
   } else {
     lcd_band_w[k] = -1;                     /* (rows packed at w: no sides) */
   }
