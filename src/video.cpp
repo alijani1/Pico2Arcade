@@ -161,8 +161,23 @@ static struct dvi_timing xl_timing_ram;
  * stream restart). dvhstx doesn't set the bus priority; PicoDVI does, for
  * this. The other DMA users - the LCD's SPI, I2S - are a few MB/s.) */
 #include "hardware/structs/bus_ctrl.h"
+/* (A test: -DXL_HSTX_DRIVE_MA=8 / 12 and -DXL_HSTX_SLEW_FAST=1 - the HSTX
+ * pads (GPIO 12-19) stronger than dvhstx's 4 mA, slow slew. The stream never
+ * restarts when the display loses sync in games (60 HDMI frames every
+ * second, bench 2026-12-12): the link itself may be marginal on this board.) */
+#ifndef XL_HSTX_DRIVE_MA
+#define XL_HSTX_DRIVE_MA 4
+#endif
+#ifndef XL_HSTX_SLEW_FAST
+#define XL_HSTX_SLEW_FAST 0
+#endif
 static void xl_timing_to_ram(void) {
   bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_DMA_W_BITS | BUSCTRL_BUS_PRIORITY_DMA_R_BITS;
+  for (int i = 12; i <= 19; ++i) {
+    gpio_set_drive_strength(i, XL_HSTX_DRIVE_MA >= 12 ? GPIO_DRIVE_STRENGTH_12MA :
+                               XL_HSTX_DRIVE_MA >= 8 ? GPIO_DRIVE_STRENGTH_8MA : GPIO_DRIVE_STRENGTH_4MA);
+    gpio_set_slew_rate(i, XL_HSTX_SLEW_FAST ? GPIO_SLEW_RATE_FAST : GPIO_SLEW_RATE_SLOW);
+  }
   const struct dvi_timing *t = hdmi.*xl_member(xl_timing_tag());
   if (!t || t == &xl_timing_ram) return;
   xl_timing_ram = *t;
