@@ -305,7 +305,7 @@ extern "C" bool romcheck_zip(const char *zipPath, char *why, size_t whyLen) {
         if (named) wrong++; else missing++;
         ok = false;
     }
-    free(zip);
+    romfs_release(zip);
     if (!ok) {
         if (missing && wrong) snprintf(why, whyLen, "%d missing, %d wrong (%s)", missing, wrong, first);
         else if (missing)     snprintf(why, whyLen, "%d file%s missing (%s)", missing, missing > 1 ? "s" : "", first);

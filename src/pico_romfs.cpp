@@ -199,6 +199,14 @@ static const uint8_t *s_xip = nullptr;       /* drive location, formatted or not
 static uint32_t s_phys = 0, s_size = 0;
 
 static void locate_drive(void);
+/* romfs_slurp's buffer back: not one in flash (0x10000000-0x10ffffff: the
+ * Duo XL's file read in place; PSRAM, at 0x11000000, is freed). */
+extern "C" void romfs_release(uint8_t *buf) {
+    const uintptr_t a = (uintptr_t)buf;
+    if (a >= 0x10000000u && a < 0x11000000u) return;
+    free(buf);
+}
+
 extern "C" void romfs_location(const uint8_t **xip, uint32_t *phys, uint32_t *size) {
     if (!s_xip) locate_drive();
     *xip = s_xip; *phys = s_phys; *size = s_size;
@@ -390,10 +398,30 @@ extern "C" bool romfs_slurp(const char *path, uint8_t **out, size_t *out_sz) {
     if (!e) { Serial.printf("[romfs] not found: %s\n", path); return false; }
     uint32_t size = rd32(e + 28), cluster = rd16(e + 26);
     if (size == 0 || size > volSize) return false;
-#if defined(PICO_FRUITJAM) && !defined(PICO_DUO_XL)   /* (the Duo XL has no PSRAM) */
+#if defined(PICO_FRUITJAM)   /* (the Duo XL too: its PSRAM if fitted, bench 2026-12-13) */
     /* Fruit Jam: in PSRAM (read once, by the unpacking) - the SRAM heap is
      * short with HDMI sound's 36 KB queue, and Xevious needs ~200 KB to load */
     uint8_t *buf = (uint8_t *)pmalloc(size);
+#ifdef PICO_DUO_XL
+    /* no PSRAM: a file in one run of clusters is read where it is, through
+     * XIP - no copy (Xevious failed to load: its zip and tables are more than
+     * the XL's ~187 KB heap); romfs_release doesn't free it */
+    if (!buf) {
+        uint32_t c = cluster, n = clusterBytes;
+        bool run = true;
+        while (n < size) {
+            const uint32_t next = fat_next(c);
+            if (!cluster_ok(next) || next != c + 1) { run = false; break; }
+            c = next;
+            n += clusterBytes;
+        }
+        if (run && cluster_ok(cluster)) {
+            *out = (uint8_t *)(vol + cluster_ofs(cluster));
+            *out_sz = size;
+            return true;
+        }
+    }
+#endif
     if (!buf) buf = (uint8_t *)malloc(size);
 #else
     uint8_t *buf = (uint8_t *)malloc(size);

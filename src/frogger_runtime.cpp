@@ -54,7 +54,7 @@ extern "C" bool runtime_load_frogger(void) {
     frogger_606      = (unsigned short (*)[8])load_frogger_tilemap_from_zip(zip, zip_sz);
     frogger_sprites  = (unsigned long  (*)[64][16])load_frogger_spritemap_from_zip(zip, zip_sz);
     frogger_colormap = (unsigned short (*)[4])load_frogger_cmap_from_zip(zip, zip_sz);
-    free(zip);
+    romfs_release(zip);
 
     bool ok = frogger_rom_cpu1 && frogger_rom_cpu2
            && frogger_606 && frogger_sprites && frogger_colormap;

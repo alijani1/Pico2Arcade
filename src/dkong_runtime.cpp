@@ -45,7 +45,7 @@ extern "C" bool runtime_load_dkong(void) {
     /* IMPORTANT: cmap_sprite loader shares the palette built by cmap_from_zip,
      * so it MUST run AFTER the cmap loader. */
     dkong_colormap_sprite = (unsigned short (*)[16][4])load_dkong_cmap_sprite_from_zip(zip, zip_sz);
-    free(zip);
+    romfs_release(zip);
 
     bool ok = dkong_rom_cpu1 && dkong_rom_cpu2
            && v_5h_b_bin && dkong_sprites
@@ -67,7 +67,7 @@ static bool load_dkongjr_set(const char *path, bool japan) {
     dkong_colormap        = (unsigned short (*)[256][4])load_dkongjr_cmap_from_zip(zip, zip_sz, japan);
     /* shares the palette the cmap loader just built */
     dkong_colormap_sprite = (unsigned short (*)[16][4])load_dkong_cmap_sprite_from_zip(zip, zip_sz);
-    free(zip);
+    romfs_release(zip);
 
     bool ok = dkong_rom_cpu1 && dkong_rom_cpu2 && v_5h_b_bin && dkong_sprites
            && dkong_colormap && dkong_colormap_sprite;

@@ -30,7 +30,7 @@ extern "C" bool runtime_load_pooyan(void) {
     pooyan_tiles    = (unsigned long (*)[8])load_pooyan_tiles_from_zip(zip, zip_sz);
     pooyan_sprites  = (unsigned char (*)[16][16])load_pooyan_sprites_from_zip(zip, zip_sz);
     unsigned short *col = load_pooyan_colors_from_zip(zip, zip_sz);
-    free(zip);
+    romfs_release(zip);
     if (col) {
         pooyan_char_colors      = (unsigned short (*)[16])col;
         pooyan_sprite_colors    = (unsigned short (*)[16])(col + 256);

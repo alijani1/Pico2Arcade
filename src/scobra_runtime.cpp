@@ -28,7 +28,7 @@ static bool load_set(const char *path, bool scramble) {
     scobra_tilemap  = (unsigned short (*)[8])load_scobra_tilemap_from_zip(zip, zip_sz, scramble);
     scobra_sprites  = (unsigned long (*)[64][16])load_scobra_spritemap_from_zip(zip, zip_sz, scramble);
     scobra_colormap = (unsigned short (*)[4])load_scobra_cmap_from_zip(zip, zip_sz, scramble);
-    free(zip);
+    romfs_release(zip);
 
     bool ok = scobra_rom_cpu1 && scobra_rom_cpu2 && scobra_tilemap && scobra_sprites && scobra_colormap;
     if (ok) scobra_stars_init();

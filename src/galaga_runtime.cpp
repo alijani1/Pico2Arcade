@@ -46,7 +46,7 @@ extern "C" bool runtime_load_galaga(void) {
     galaga_colormap_tiles   = (unsigned short (*)[4])load_galaga_cmap_tiles_from_zip(zip, zip_sz);
     galaga_colormap_sprites = (unsigned short (*)[4])load_galaga_cmap_sprites_from_zip(zip, zip_sz);
     galaga_wavetable        = (signed char    (*)[32])load_galaga_wavetable_from_zip(zip, zip_sz);
-    free(zip);
+    romfs_release(zip);
 
     bool ok = galaga_rom_cpu1 && galaga_rom_cpu2 && galaga_rom_cpu3
            && gg1_9_4l && galaga_sprites

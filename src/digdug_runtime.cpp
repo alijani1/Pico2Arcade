@@ -72,7 +72,7 @@ extern "C" bool runtime_load_digdug(void) {
     digdug_colormap_sprites = (unsigned short (*)[4])load_digdug_cmap_sprites_from_zip(zip, zip_sz);
     digdug_colormaps        = (unsigned short (*)[4])load_digdug_cmap_from_zip(zip, zip_sz);
     digdug_wavetable        = (signed char    (*)[32])load_digdug_wavetable_from_zip(zip, zip_sz);
-    free(zip);
+    romfs_release(zip);
 
     bool ok = digdug_rom_cpu1 && digdug_rom_cpu2 && digdug_rom_cpu3
            && digdug_playfield && dd1_9 && dd1_11 && digdug_sprites

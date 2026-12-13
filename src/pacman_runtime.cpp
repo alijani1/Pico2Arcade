@@ -60,7 +60,7 @@ extern "C" bool runtime_load_pacman(void) {
     pacman_colormap  = (unsigned short (*)[4])load_pacman_cmap_from_zip(zip, zip_sz);
     pacman_sprites   = (unsigned long  (*)[64][16])load_pacman_spritemap_from_zip(zip, zip_sz);
     pacman_wavetable = (signed char    (*)[32])load_pacman_wavetable_from_zip(zip, zip_sz);
-    free(zip);
+    romfs_release(zip);
 
     bool ok = pacman_rom && pacman_5e && pacman_colormap
            && pacman_sprites && pacman_wavetable;

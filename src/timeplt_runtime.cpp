@@ -29,7 +29,7 @@ extern "C" bool runtime_load_timeplt(void) {
     timeplt_tiles    = (unsigned short (*)[8])load_timeplt_tiles_from_zip(zip, zip_sz);
     timeplt_sprites  = (unsigned long (*)[16])load_timeplt_sprites_from_zip(zip, zip_sz);
     unsigned short *col = load_timeplt_colors_from_zip(zip, zip_sz);
-    free(zip);
+    romfs_release(zip);
     if (col) {
         timeplt_char_colors   = (unsigned short (*)[4])col;
         timeplt_sprite_colors = (unsigned short (*)[4])(col + 128);

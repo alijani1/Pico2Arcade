@@ -1937,6 +1937,9 @@ static void xl_lcd_begin(void) {
   xl_dbg("[xl] %5lu ms  LCD at %lu Hz, DMA %s, timer %s (alarm %d)\n", (unsigned long)millis(),
          (unsigned long)spi_get_baudrate(spi1), dma ? "on" : "FAILED", timer ? "on" : "FAILED",
          lcd_pool ? (int)alarm_pool_hardware_alarm_num(lcd_pool) : -1);
+  xl_dbg("[xl] %5lu ms  PSRAM %lu KB%s\n", (unsigned long)millis(), (unsigned long)(rp2040.getPSRAMSize() / 1024),
+         rp2040.getPSRAMSize() ? "" : " (none: zips read in place from flash)");
+  Serial.printf("[video] PSRAM %lu KB\n", (unsigned long)(rp2040.getPSRAMSize() / 1024));
 }
 
 /* Core 0's polls (pico_input.cpp: buttons_get, pico_input_poll): the second

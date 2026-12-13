@@ -38,7 +38,7 @@ extern "C" bool runtime_load_xevious(void) {
     xevious_sprites   = (unsigned long (*)[32])load_xevious_sprites_from_zip(zip, zip_sz);
     unsigned short *col = load_xevious_colors_from_zip(zip, zip_sz);
     xevious_wavetable = (signed char (*)[32])load_xevious_wavetable_from_zip(zip, zip_sz);
-    free(zip);
+    romfs_release(zip);
     if (col) {
         xevious_cmap_fg  = (unsigned short (*)[2])col;
         xevious_cmap_bg  = (unsigned short (*)[4])(col + 128);

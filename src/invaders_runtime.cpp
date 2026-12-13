@@ -26,7 +26,7 @@ extern "C" bool runtime_load_invaders(void) {
         ok = zip_extract_public(zip, zip_sz, names[i], rom + i * 0x800, 0x800, &got) && got == 0x800;
         if (!ok) Serial.printf("[invaders] %s missing or wrong size\n", names[i]);
     }
-    free(zip);
+    romfs_release(zip);
     if (!ok) { free(rom); return false; }
     invaders_rom = rom;
     Serial.println("[invaders] runtime load OK");

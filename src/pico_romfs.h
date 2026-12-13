@@ -37,6 +37,9 @@ bool romfs_init(void);
 bool romfs_exists(const char *path);
 /* Read the whole file into a malloc'd buffer (caller frees). */
 bool romfs_slurp(const char *path, uint8_t **out, size_t *out_sz);
+/* Give back romfs_slurp's buffer (not free(): on the Duo XL without PSRAM it
+ * may be the file itself, in flash). */
+void romfs_release(uint8_t *buf);
 /* Short human description of where ROMs go, for menu/error text. */
 const char *romfs_where(void);
 /* Flash boards only: the drive's XIP address, physical flash offset and size
