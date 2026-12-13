@@ -218,6 +218,20 @@ static volatile uint32_t xl_gap_n = 0, xl_gap_us = 0, xl_gap_line = 0, xl_gap_ro
 static volatile uint32_t xl_gap_max = 0, xl_fifo_min = 0xFF, xl_fifo_empty = 0;
 static volatile bool xl_gap_lcd = false, xl_gap_emu = false;
 static volatile uint32_t xl_probe_ms = 0, xl_probe_us = 0;     /* the TV check (Auto): when, how long */
+/* (Later, 2026-12-13: the blank-outs stayed with 3 cables, 2 monitors, on
+ * battery. dvhstx restarts its stream - DMA aborted, the HSTX reset, the
+ * frame begun again mid-way - when its interrupt comes too late for the DMA
+ * ring (4 channels with sound: each active line is 2 transfers, so 2 lines
+ * of slack, half of what it has without), and the frame count per second
+ * stays ~60: that check couldn't see one. Here each frame's length (from
+ * its first picture line, hdmi_line): one off by more than XL_ODD_US from
+ * the one before = a restart (or a mode change), a line at once with what
+ * was going on.) */
+#ifndef XL_ODD_US
+#define XL_ODD_US 100
+#endif
+static volatile uint32_t xl_odd_n = 0, xl_odd_us = 0, xl_odd_prev = 0, xl_odd_ms = 0, xl_odd_row = 0;
+static volatile bool xl_odd_lcd = false, xl_odd_emu = false;
 static void xl_hdmi_watch(void);
 static bool lcd_y_now(void);                               /* an LCD frame going (below) */
 static void xl_wait_extras(void) {
@@ -432,8 +446,24 @@ static void __not_in_flash_func(hdmi_line)(uint32_t v_scanline, uint32_t active_
   (void)v_scanline;
 #ifdef PICO_DUO_XL
   {
-    static uint32_t last = 0;
+    static uint32_t last = 0, frame_at = 0, period = 0;
     const uint32_t now = timer_hw->timerawl;
+    if (active_line == 0) {                   /* a frame's first picture line: its length */
+      if (frame_at) {
+        const uint32_t p = now - frame_at;
+        if (period && (p > period + XL_ODD_US || p + XL_ODD_US < period)) {
+          xl_odd_n++;
+          xl_odd_us = p;
+          xl_odd_prev = period;
+          xl_odd_ms = now / 1000;
+          xl_odd_row = (uint32_t)cur_row;
+          xl_odd_lcd = lcd_y_now();
+          xl_odd_emu = g_emu_busy != 0;
+        }
+        period = p;
+      }
+      frame_at = now;
+    }
     if (active_line != 0 && last) {
       const uint32_t gap = now - last;
       if (gap > xl_gap_max) xl_gap_max = gap;
@@ -2420,6 +2450,20 @@ static void xl_hdmi_watch(void) {
       saves = g_hs_saves;
     }
   }
+  {
+    static uint32_t odd_seen = 0;
+    static const char *const GS[4] = { "Auto", "HDMI", "LCD", "Both" };
+    const uint32_t n = xl_odd_n;
+    if (n != odd_seen) {
+      odd_seen = n;
+      const int gs = (g_xl_game_screen >= 0 && g_xl_game_screen <= 3) ? g_xl_game_screen : 0;
+      xl_dbg("[xl] %6lu ms  HDMI: a frame of %lu us after one of %lu - a stream restart? (%lu so far); render row %lu, "
+             "LCD frame %s, emulator %s, %s; TV check %ld ms before (%lu us)\n",
+             (unsigned long)xl_odd_ms, (unsigned long)xl_odd_us, (unsigned long)xl_odd_prev, (unsigned long)n,
+             (unsigned long)xl_odd_row, xl_odd_lcd ? "going" : "idle", xl_odd_emu ? "busy" : "idle",
+             hdmi_game ? GS[gs] : "menu", xl_probe_ms ? (long)(xl_odd_ms - xl_probe_ms) : -1L, (unsigned long)xl_probe_us);
+    }
+  }
   static uint32_t seen = 0;
   const uint32_t n = xl_gap_n;
   if (n == seen) return;
@@ -2997,10 +3041,10 @@ void Video::fps_stats_tick(void) {
                (unsigned long)a_rp[3], wide_w, LCD_BAND, (unsigned long)(lcd_mk_n ? lcd_mk_sum / lcd_mk_n : 0),
                (unsigned long)lcd_mk_max, (unsigned long)send_us);
       lcd_mk_max = lcd_mk_sum = lcd_mk_n = 0;
-      char l4[240];
+      char l4[320];
       snprintf(l4, sizeof l4, "[xl] %6lu ms  10 s: HDMI line interrupts: longest gap %lu us, %lu late (> %d us) so far; "
-               "HSTX FIFO lowest %lu, empty seen %lu times; USB buttons now %02lx\n",
-               (unsigned long)now, (unsigned long)xl_gap_max, (unsigned long)xl_gap_n, XL_GAP_US,
+               "%lu odd frames (restarts?) so far; HSTX FIFO lowest %lu, empty seen %lu times; USB buttons now %02lx\n",
+               (unsigned long)now, (unsigned long)xl_gap_max, (unsigned long)xl_gap_n, XL_GAP_US, (unsigned long)xl_odd_n,
                (unsigned long)xl_fifo_min, (unsigned long)xl_fifo_empty,
                (unsigned long)(pico_input_usb_info() >> 8) & 0xFF);
       xl_gap_max = 0;
