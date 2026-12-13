@@ -2291,7 +2291,22 @@ static void xl_game_screen_apply(void) {
 /* xl_wait_extras, every frame: a late line interrupt seen (hdmi_line) - a
  * line at once, with what was going on then; and every 10 s the longest gap
  * and the HSTX FIFO's lowest level (xl_hdmi_watch_10s, the 10 s line). */
+extern "C" uint32_t pico_input_usb_info(void);   /* pico_input.cpp */
+extern "C" volatile unsigned g_hs_saves;     /* pico_hiscore.cpp */
 static void xl_hdmi_watch(void) {
+  {
+    /* the USB pads: a line when one comes or goes, or a high score is saved
+     * (a flash write: the Duo XL can't power-cycle pads that slept through it) */
+    static uint32_t was = 0xFFFFFFFF, saves = 0xFFFFFFFF;
+    const uint32_t u = pico_input_usb_info() & 0x0F;
+    if (u != was || g_hs_saves != saves) {
+      xl_dbg("[xl] %6lu ms  USB: host %s, pad 1 %s, pad 2 %s, keyboard %s; high scores saved %u\n",
+             (unsigned long)millis(), (u & 8) ? "up" : "not started", (u & 1) ? "on" : "-",
+             (u & 2) ? "on" : "-", (u & 4) ? "on" : "-", g_hs_saves);
+      was = u;
+      saves = g_hs_saves;
+    }
+  }
   static uint32_t seen = 0;
   const uint32_t n = xl_gap_n;
   if (n == seen) return;
@@ -2781,11 +2796,12 @@ void Video::fps_stats_tick(void) {
                (unsigned long)a_rp[3], wide_w, LCD_BAND, (unsigned long)(lcd_mk_n ? lcd_mk_sum / lcd_mk_n : 0),
                (unsigned long)lcd_mk_max, (unsigned long)send_us);
       lcd_mk_max = lcd_mk_sum = lcd_mk_n = 0;
-      char l4[200];
+      char l4[240];
       snprintf(l4, sizeof l4, "[xl] %6lu ms  10 s: HDMI line interrupts: longest gap %lu us, %lu late (> %d us) so far; "
-               "HSTX FIFO lowest %lu, empty seen %lu times\n",
+               "HSTX FIFO lowest %lu, empty seen %lu times; USB buttons now %02lx\n",
                (unsigned long)now, (unsigned long)xl_gap_max, (unsigned long)xl_gap_n, XL_GAP_US,
-               (unsigned long)xl_fifo_min, (unsigned long)xl_fifo_empty);
+               (unsigned long)xl_fifo_min, (unsigned long)xl_fifo_empty,
+               (unsigned long)(pico_input_usb_info() >> 8) & 0xFF);
       xl_gap_max = 0;
       xl_fifo_min = 0xFF;
       xl_fifo_empty = 0;

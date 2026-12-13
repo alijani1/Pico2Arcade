@@ -467,6 +467,16 @@ extern "C" void pico_input_core1_usb_poll(void) {
     s_usbState = st;
 }
 
+#ifdef PICO_DUO_XL
+/* video.cpp's debug line (bench 2026-12-13: the USB pad seemed dead in
+ * Pac-Man and Pooyan): bit 0 / 1 pad 1 / 2 there, bit 2 a keyboard, bit 3
+ * the host started, bits 8-15 the pads' BUTTON_* now. */
+extern "C" uint32_t pico_input_usb_info(void) {
+    return (usb_pads_connected(0) ? 1u : 0u) | (usb_pads_connected(1) ? 2u : 0u) |
+           (usb_pads_keyboard() ? 4u : 0u) | (s_usbStarted ? 8u : 0u) | ((uint32_t)s_usbState << 8);
+}
+#endif
+
 /* Core 0: the serial monitor (its keys are held in s_serUntil). */
 static void usb_poll(void) {
     serial_poll();
