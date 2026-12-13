@@ -193,6 +193,7 @@ extern "C" void pico_config_flush(void) {   /* (the flags are written at once; t
     pico_input_flash_written();
 #endif
     Serial.printf("[cfg] Duo XL settings saved\n");
+    xl_dbg("[cfg] %6lu ms  Duo XL settings written to flash\n", (unsigned long)millis());
 }
 #else
 extern "C" void pico_config_flush(void) {}   /* (nothing in flash: the flags are written at once) */

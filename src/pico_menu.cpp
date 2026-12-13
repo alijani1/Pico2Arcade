@@ -222,6 +222,7 @@ extern "C" void pico_config_flush(void);              /* pico_config.cpp: write 
 extern "C" volatile int g_xl_game_screen;            /* video.cpp: the Game screen row */
 extern "C" void pico_config_save_game_screen(int s);  /* pico_config.cpp */
 extern "C" bool pico_input_xl_held(int bit);         /* pico_input.cpp: an expander button down (3: Yellow) */
+extern "C" uint32_t pico_input_usb_info(void);       /* pico_input.cpp: bits 0-2 a pad / keyboard on */
 #endif
 #include "pico_audio.h"                              /* the Sound row: pico_audio_*_sound_output */
 #endif
@@ -1033,7 +1034,19 @@ extern "C" void pico_menu_pick_and_load(void) {
 #ifdef A8_MENU_MUSIC
             pico_audio_menu_sound(0, 0);  /* the list's sound off (muted: the game unmutes it) */
 #endif
+#ifdef PICO_DUO_XL
+            /* (2026-12-13: not with a USB device on - the write holds
+             * interrupts off and core 1, the USB host's, still: no USB frames
+             * for its tens of ms, the pads suspend, and some never wake; the
+             * Duo XL can't power-cycle its ports to wake them (pico_input.cpp
+             * pico_input_flash_written) - the pad dead in the game once in a
+             * while, after a setting changed in the list. Then written when
+             * the game is left, before the restart (handoff_relaunch_arcade /
+             * handoff_exit_to_cartreader).) */
+            if (!(pico_input_usb_info() & 7)) pico_config_flush();
+#else
             pico_config_flush();          /* the settings changed in the list: written now (pico_config.cpp) */
+#endif
 #endif
             if (games[cand].loader()) g = cand;
             else show_load_error(tft, cand);
