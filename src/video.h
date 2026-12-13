@@ -20,6 +20,11 @@ public:
   // Push `len` RGB565 pixels into the current draw window (row-major).
   // The game blits full frames or narrow strips using this.
   void write(uint16_t *colors, uint32_t len);
+#ifdef PICO_DUO_XL
+  /* video.cpp: the once-a-second numbers, from the HDMI vblank wait (not at
+   * the frame's last strip, before update_screen has started the emulator) */
+  void xl_stats_tick(void) { fps_stats_tick(); }
+#endif
 
 private:
   /* Once a second: FPS/CPU stats to serial + optional on-screen overlay. */

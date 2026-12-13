@@ -62,6 +62,10 @@ static void xl_lcd_to_game(void);                      /* hdmi_game_start: the c
 /* core 0 renders a game frame (from the HDMI vertical blank to Video::write's
  * last strip): the LCD's timer makes no game band meanwhile */
 static volatile bool lcd_render_busy = false;
+static bool lcd_step(void);
+static volatile bool lcd_worked = false;           /* lcd_step made a band this time */
+static Video *volatile xl_stats_video = nullptr;   /* Video::write: the once-a-second numbers are due */
+static void xl_wait_extras(void);
 extern "C" bool pico_input_xl_held(int bit);           /* pico_input.cpp: an expander button down */
 #endif
 
@@ -163,6 +167,18 @@ template struct xl_member_of<xl_scanline_tag, &pimoroni::DVHSTX::v_scanline>;
  * the blanking's lines are the vertical blank, the picture after). */
 extern "C" volatile unsigned long g_emu_busy, g_emu_busy_max;
 static volatile uint32_t xl_render_overlap = 0, xl_render_late_max = 0, xl_render_n = 0;
+/* The once-a-second numbers (Video::write left them due), timed: on the
+ * bench a 21 ms hold-up of core 0 came once a second. */
+static uint32_t xl_stats_us = 0;
+static void xl_wait_extras(void) {
+  Video *v = xl_stats_video;
+  if (!v) return;
+  xl_stats_video = nullptr;
+  const uint32_t t0 = time_us_32();
+  v->xl_stats_tick();
+  const uint32_t d = time_us_32() - t0;
+  if (d > 1000) xl_stats_us = d;            /* (the second the numbers went out) */
+}
 void video_xl_render_start(void) {
   xl_render_n++;
   if (g_emu_busy) xl_render_overlap++;
@@ -894,8 +910,18 @@ int video_hdmi_wait_vblank(void) {
   static uint32_t last = 0;
   const uint32_t t0 = time_us_32();
   uint32_t f;
+#ifdef PICO_DUO_XL
+  xl_wait_extras();                             /* the once-a-second numbers: here, after update_screen */
+#endif
   while ((f = hdmi.get_frame_count()) == last && time_us_32() - t0 < 50000) {
     hdmi_audio_feed();                          /* (HDMI sound: keep its queue topped up meanwhile) */
+#ifdef PICO_DUO_XL
+    if (hdmi_game) {                            /* the LCD's frame in this idle time (lcd_step) */
+      lcd_worked = false;
+      lcd_step();
+      if (lcd_worked) continue;                 /* (more to make: no sleep) */
+    }
+#endif
     __wfe();
   }
   const uint32_t gone = last ? f - last : 1;
@@ -1573,7 +1599,7 @@ extern "C" void xl_dbg(const char *fmt, ...) {
     uart_set_baudrate(uart0, 115200);
     xl_uart_peri = clock_get_hz(clk_peri);
   }
-  char line[200];
+  char line[320];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(line, sizeof(line), fmt, ap);
@@ -1687,12 +1713,23 @@ static void PICO_HOT_RAM(lcd_make_game)(uint16_t *buf, int y0, int k) {
 }
 
 static void PICO_HOT_RAM(lcd_make)(int k, int y0) {
+  lcd_worked = true;
   if (lcd_src_game) lcd_make_game(lcd_bands[k], y0, k);
   else              lcd_make_canvas(lcd_bands[k], y0, canvas8, k);
 }
 
 /* The timer (core 0, every 500 us, the lowest priority). */
-static bool PICO_HOT_RAM(xl_lcd_tick)(repeating_timer_t *) {
+/* One step of the LCD's frame: start one, make a band, send one. In the
+ * menus from the 500 us timer; in a game from core 0's wait for the HDMI
+ * vertical blank (video_hdmi_wait_vblank) - the idle time after
+ * update_screen. (Since, bench 2026-12-12: in a game the timer made the
+ * frame's ~20 bands back to back right after the render, ~6 ms in which its
+ * interrupt left core 0's thread almost no time: update_screen told the
+ * emulator to start its next frame that much later, it then ran into the
+ * next render every second frame (the LCD's), and the render drew Galaga's
+ * video memory while core 1 changed it - the tearing the Fruit Jam, with no
+ * LCD, doesn't show.) */
+static bool PICO_HOT_RAM(lcd_step)(void) {
   if (!lcd_up || !lcd_bands[0]) return true;
   const bool busy = tft.DMA_Enabled && tft.dmaBusy();
   if (lcd_y < 0) {                          /* no frame going: start one? */
@@ -1757,6 +1794,10 @@ static bool PICO_HOT_RAM(xl_lcd_tick)(repeating_timer_t *) {
   tft.endWrite();                           /* all of it sent */
   lcd_y = -1;
   lcd_frames++;
+  return true;
+}
+static bool PICO_HOT_RAM(xl_lcd_tick)(repeating_timer_t *) {
+  if (!hdmi_game) lcd_step();               /* (a game: video_hdmi_wait_vblank) */
   return true;
 }
 
@@ -2077,7 +2118,12 @@ void Video::write(uint16_t *colors, uint32_t len) {
     push_banded(TFT_X_OFFSET, TFT_Y_OFFSET, GAME_W, GAME_H, frame_buf);
 #endif
     cur_row = 0;
+#ifdef PICO_DUO_XL
+    xl_stats_video = this;                    /* (the numbers from video_hdmi_wait_vblank: not before
+                                               * update_screen has started the emulator's next frame) */
+#else
     fps_stats_tick();
+#endif
   }
 }
 
@@ -2179,6 +2225,85 @@ void Video::fps_stats_tick(void) {
   last_ms = now; last_frames = frames;
   last_emu_frames = ef; last_emu_us = eus;
 
+#ifdef PICO_DUO_XL
+  /* The Duo XL: the numbers gathered for 10 s, then printed at once (Serial
+   * and the debug UART) - printing every second held core 0 up (bench
+   * 2026-12-12: a 21 ms stall once a second). Per second: the counters
+   * below are read and cleared as before; over the 10 s: sums, the worst and
+   * the best. */
+  {
+    static uint32_t secs = 0, last_hdmi_frames = 0, last_lcd = 0, last_skip = 0;
+    static uint32_t a_scr_min, a_emu_max, a_render_max, a_hf_min, a_hf_max, a_cb_max, a_lcd, a_skip,
+                    a_ov, a_n, a_busy, a_late, a_irq_max, a_xip_max;
+#ifdef A8_HDMI_AUDIO
+    static uint32_t a_gap, a_qlow, a_short;
+#endif
+    if (secs == 0) {
+      a_scr_min = 0xFFFF; a_emu_max = 0; a_render_max = 0; a_hf_min = 0xFFFF; a_hf_max = 0; a_cb_max = 0;
+      a_lcd = a_skip = a_ov = a_n = a_busy = a_late = a_irq_max = a_xip_max = 0;
+#ifdef A8_HDMI_AUDIO
+      a_gap = 0; a_qlow = 0xFFFF; a_short = 0;
+#endif
+    }
+    const uint32_t acc = xip_ctrl_hw->ctr_acc, hit = xip_ctrl_hw->ctr_hit;
+    xip_ctrl_hw->ctr_acc = 0;
+    xip_ctrl_hw->ctr_hit = 0;
+    const uint32_t us = hdmi_irq_us, fr = hdmi.get_frame_count();
+    hdmi_irq_us = 0;
+    hdmi_irq_lines = 0;
+    const uint32_t render_us = g_hdmi_render_n ? g_hdmi_render_us / g_hdmi_render_n : 0;
+    g_hdmi_render_us = g_hdmi_render_n = 0;
+    const uint32_t hf = fr - last_hdmi_frames;
+    last_hdmi_frames = fr;
+    const uint32_t mx = hdmi_irq_max;
+    hdmi_irq_max = 0;
+    const uint32_t scr10 = (uint32_t)(scr_fps * 10.0f), emu_us = (uint32_t)(emu_ms * 1000.0f);
+    if (scr10 < a_scr_min) a_scr_min = scr10;
+    if (emu_us > a_emu_max) a_emu_max = emu_us;
+    if (render_us > a_render_max) a_render_max = render_us;
+    if (hf < a_hf_min) a_hf_min = hf;
+    if (hf > a_hf_max) a_hf_max = hf;
+    if (mx > a_cb_max) a_cb_max = mx;
+    if (us > a_irq_max) a_irq_max = us;
+    if (acc - hit > a_xip_max) a_xip_max = acc - hit;
+    a_lcd += lcd_frames - last_lcd;  last_lcd = lcd_frames;
+    a_skip += lcd_skipped - last_skip;  last_skip = lcd_skipped;
+    a_ov += xl_render_overlap;  a_n += xl_render_n;
+    if (xl_render_late_max > a_late) a_late = xl_render_late_max;
+    if (g_emu_busy_max > a_busy) a_busy = g_emu_busy_max;
+    xl_render_overlap = xl_render_n = xl_render_late_max = 0;
+    g_emu_busy_max = 0;
+#ifdef A8_HDMI_AUDIO
+    if (ha_gap_max > a_gap) a_gap = ha_gap_max;
+    if (ha_level_min < a_qlow) a_qlow = ha_level_min;
+    a_short += ha_short;
+    ha_gap_max = 0; ha_level_min = 0xFFFF; ha_short = 0;
+#endif
+    if (++secs >= 10) {
+      secs = 0;
+      char l1[320], l2[320];
+      snprintf(l1, sizeof l1, "[xl] %6lu ms  10 s: screen %lu.%lu fps at worst, emu %lu us/frame at most, render %lu us/frame at most, "
+               "HDMI %lu-%lu frames/s, line IRQ %lu us/s at most (longest %lu us), LCD %lu frames (+%lu skipped), XIP miss %luk/s at most\n",
+               (unsigned long)now, (unsigned long)(a_scr_min / 10), (unsigned long)(a_scr_min % 10), (unsigned long)a_emu_max,
+               (unsigned long)a_render_max, (unsigned long)a_hf_min, (unsigned long)a_hf_max, (unsigned long)a_irq_max,
+               (unsigned long)a_cb_max, (unsigned long)a_lcd, (unsigned long)a_skip, (unsigned long)(a_xip_max / 1000));
+#ifdef A8_HDMI_AUDIO
+      snprintf(l2, sizeof l2, "[xl] %6lu ms  10 s: overlap %lu of %lu renders, core 1 busy %lu us at most, render start line %lu at most; "
+               "HDMI sound feed: longest wait %lu us, queue low %lu, %lu short; last print %lu us\n",
+               (unsigned long)now, (unsigned long)a_ov, (unsigned long)a_n, (unsigned long)a_busy, (unsigned long)a_late,
+               (unsigned long)a_gap, (unsigned long)a_qlow, (unsigned long)a_short, (unsigned long)xl_stats_us);
+#else
+      snprintf(l2, sizeof l2, "[xl] %6lu ms  10 s: overlap %lu of %lu renders, core 1 busy %lu us at most, render start line %lu at most; last print %lu us\n",
+               (unsigned long)now, (unsigned long)a_ov, (unsigned long)a_n, (unsigned long)a_busy, (unsigned long)a_late,
+               (unsigned long)xl_stats_us);
+#endif
+      Serial.print(l1);
+      Serial.print(l2);
+      xl_dbg("%s", l1);
+      xl_dbg("%s", l2);
+    }
+  }
+#else
   Serial.printf("[video] screen %.1f fps  emu %.1f fps  cpu %.2f ms/frame (%.0f%%)\n",
                 scr_fps, emu_fps, emu_ms, emu_ms / FRAME_BUDGET_MS * 100.0f);
 #ifdef PICO_HDMI
@@ -2227,8 +2352,9 @@ void Video::fps_stats_tick(void) {
 #ifdef A8_HDMI_AUDIO
       Serial.printf("[video] HDMI sound feed: longest wait %lu us, queue low %lu of %lu packets, %lu feeds short of samples\n",
                     (unsigned long)ha_gap_max, (unsigned long)ha_level_min, (unsigned long)HDMI_AUDIO_TARGET, (unsigned long)ha_short);
-      xl_dbg("[xl] %6lu ms  HDMI sound feed: longest wait %lu us, queue low %lu, %lu short\n", (unsigned long)now,
-             (unsigned long)ha_gap_max, (unsigned long)ha_level_min, (unsigned long)ha_short);
+      xl_dbg("[xl] %6lu ms  HDMI sound feed: longest wait %lu us, queue low %lu, %lu short; the last numbers took %lu us\n",
+             (unsigned long)now, (unsigned long)ha_gap_max, (unsigned long)ha_level_min, (unsigned long)ha_short,
+             (unsigned long)xl_stats_us);
       ha_gap_max = 0; ha_level_min = 0xFFFF; ha_short = 0;
 #endif
       xl_dbg("[xl] %6lu ms  game: emu %.2f ms/frame, render %lu us/frame; overlap %lu of %lu, core 1 busy max %lu us, render start line max %lu\n",
@@ -2244,6 +2370,7 @@ void Video::fps_stats_tick(void) {
 #endif
   }
 #endif
+#endif  /* PICO_DUO_XL */
 #ifdef PICO_HDMI
   (void)shown;                 /* (HDMI: the overlay box, hdmi_overlay_fps) */
   hdmi_overlay_fps(scr_fps, emu_fps, emu_ms / FRAME_BUDGET_MS * 100.0f);
