@@ -1299,9 +1299,21 @@ static void hdmi_overlay_fps(float scr_fps, float emu_fps, float load) {
   {
     static bool was_on = false;
     if (g_show_fps) {
-      TFT_eSprite s(&tft);
-      s.setColorDepth(16);
-      if (s.createSprite(LCD_OV_W, LCD_OV_H)) {
+      /* One sprite, made once and kept (2026-12-13): it was made and deleted
+       * every second - the Arduino core's calloc / free run with interrupts
+       * off on the core (malloc-lock.cpp), calloc zeroing the buffer so: up
+       * to 66 us with HDMI's DMA interrupt held up, past the ~40 us its ring
+       * has with sound (two transfers a line), and dvhstx restarted the
+       * stream - the TV's blank-outs, once a second at most, caught by the
+       * interrupt probe (xl_dma2_wrap) at interrupts() from __wrap_calloc /
+       * deleteSprite and at drawChar here. */
+      static TFT_eSprite s(&tft);
+      static bool made = false;
+      if (!made) {
+        s.setColorDepth(16);
+        made = s.createSprite(LCD_OV_W, LCD_OV_H) != nullptr;
+      }
+      if (made) {
         s.fillSprite(TFT_BLACK);
         s.setTextFont(1);
         s.setTextSize(1);
@@ -1312,7 +1324,6 @@ static void hdmi_overlay_fps(float scr_fps, float emu_fps, float load) {
         s.setTextColor(load < 80.0f ? TFT_GREEN : load < 95.0f ? TFT_YELLOW : TFT_RED, TFT_BLACK);
         s.setCursor(0, 20); s.printf("%.0f%%", load);
         memcpy(lcd_ov_px, s.getPointer(), sizeof(lcd_ov_px));   /* (the sprite's: byte-swapped already) */
-        s.deleteSprite();
         lcd_ov_have = true;
         lcd_ov_dirty = true;
       }
