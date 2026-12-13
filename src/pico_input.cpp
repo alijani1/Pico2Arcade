@@ -42,6 +42,12 @@ static inline bool pin_low(int p) {
 extern "C" void video_xl_service(void);
 /* video.cpp (hdmi_begin): an expander button held at power-on */
 extern "C" bool pico_input_xl_held(int bit) { return xl_expRead((uint8_t)bit) == 0; }
+/* pico_drive.cpp (core 0, its own loop): a pin low, expander pins too - the
+ * expander read fresh here (nothing else polls it in the ROM drive's loop) */
+extern "C" bool pico_input_pin_low(int p) {
+    if (p >= XL_EXP_PIN_BASE) xl_expPoll();
+    return pin_low(p);
+}
 /* A TV on the HDMI port (core 0, I2C0 - the expander's bus): its EDID at
  * 0x50 answers on the DDC lines (the board's BSS138 shifter to GPIO 20 / 21;
  * the hot-plug pin goes to the ESP32-C3 only). video.cpp: Game screen Auto. */

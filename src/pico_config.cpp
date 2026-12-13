@@ -54,6 +54,56 @@ extern "C" {
 extern "C" volatile int g_scale_mode;    /* video.cpp */
 extern "C" volatile int g_stretch;       /* video.cpp: landscape Width step */
 #endif
+#ifdef PICO_DUO_XL
+/* Duo XL: the adapter passes and keeps only the portrait flag (its
+ * arcadeLaunch / arcadeTakeReturnState) - Show FPS, Scale, Width and the rest
+ * were lost on every return to it. So they're kept here too, in the sector
+ * the adapter's XL flash map leaves free below the high scores (its
+ * include/arcade.hpp: 0x9A1000-0x9FEFFF unused), written by
+ * pico_config_flush - when a game is picked and before every restart, as on
+ * the Fruit Jam (a flash write stops the HDMI picture for a moment). */
+#ifndef XL_CFG_PHYS
+#define XL_CFG_PHYS 0x9FE000u
+#endif
+#include <hardware/flash.h>
+#include <hardware/sync.h>
+#include "pico_audio.h"
+struct XlCfg { uint32_t magic; uint8_t show_fps, scale, stretch, hdmi_mode, sound, game_screen, pad[2]; };
+static const uint32_t XL_CFG_MAGIC = 0x58434647u;   /* "GFCX" */
+extern "C" volatile int g_hdmi_mode;      /* video.cpp */
+extern "C" volatile int g_xl_game_screen; /* video.cpp */
+extern "C" void __no_inline_not_in_flash_func(pico_flash_erase_program)(uint32_t ofs, const uint8_t *data, size_t len);
+extern "C" bool pico_hiscore_core1_parked(void);   /* pico_hiscore.cpp: core 1 already parked (a save, then the exit) */
+#ifdef PICO_USB_HOST
+extern "C" void pico_input_flash_written(void);
+#endif
+static void xl_cfg_now(XlCfg &c) {
+    memset(&c, 0, sizeof(c));
+    c.magic = XL_CFG_MAGIC;
+    c.show_fps = g_show_fps ? 1 : 0;
+    c.scale = (uint8_t)g_scale_mode;
+    c.stretch = (uint8_t)g_stretch;
+    c.hdmi_mode = (uint8_t)(g_hdmi_mode >= 0 ? g_hdmi_mode + 1 : 0);
+#ifdef A8_HDMI_AUDIO
+    c.sound = (uint8_t)(pico_audio_get_sound_output() + 1);
+#endif
+    c.game_screen = (uint8_t)(g_xl_game_screen + 1);
+}
+static void xl_cfg_load(void) {
+    const XlCfg *f = (const XlCfg *)(XIP_BASE + XL_CFG_PHYS);
+    if (f->magic != XL_CFG_MAGIC) return;
+    g_show_fps = f->show_fps ? 1 : 0;
+    if (f->scale <= SCALE_DROP) g_scale_mode = f->scale;
+    if (f->stretch <= 7) g_stretch = f->stretch;
+    g_hdmi_mode = (f->hdmi_mode >= 1 && f->hdmi_mode <= 16) ? f->hdmi_mode - 1 : -1;
+#ifdef A8_HDMI_AUDIO
+    if (f->sound >= 1 && f->sound <= 5) pico_audio_set_sound_output(f->sound - 1);
+#endif
+    if (f->game_screen >= 1 && f->game_screen <= 4) g_xl_game_screen = f->game_screen - 1;
+    Serial.printf("[cfg] Duo XL settings from flash: fps %d, scale %d, width %d, mode %d, sound %d, game screen %d\n",
+                  f->show_fps, f->scale, f->stretch, f->hdmi_mode, f->sound, f->game_screen);
+}
+#endif
 static void flags_update(int clear, int set) {
     int f = handoff_flags_read();
     if (f < 0) f = 0;
@@ -70,6 +120,9 @@ extern "C" void pico_config_load(void) {
         g_stretch = (f & HANDOFF_FLAG_WIDTH_MASK) >> HANDOFF_FLAG_WIDTH_SHIFT;
 #endif
     }
+#ifdef PICO_DUO_XL
+    xl_cfg_load();          /* Show FPS, Scale, Width, screen mode, Sound, Game screen: our own flash */
+#endif
     Serial.printf("[cfg] landscape=%d show_fps=%d (from Quad)\n", g_landscape_mode, g_show_fps);
 }
 extern "C" void pico_config_save_landscape(int on) {
@@ -97,19 +150,42 @@ extern "C" void pico_config_save_stretch(int idx) {
  * the screen mode and the Sound row's output are kept for this run only (the
  * host keeps no room for them; the adapter's settings / our high-score
  * sector would need a format change).
- * TODO: keep the HDMI screen mode and the sound output across launches. */
+ * TODO: keep the HDMI screen mode and the sound output across launches.
+ * (Done on the Duo XL: its own flash sector, xl_cfg_load / pico_config_flush.) */
 extern "C" volatile int g_hdmi_mode;     /* video.cpp */
-extern "C" void pico_config_save_hdmi_mode(int m) { g_hdmi_mode = m; }
+extern "C" void pico_config_save_hdmi_mode(int m) { g_hdmi_mode = m; }   /* (Duo XL: written by pico_config_flush) */
 #ifdef A8_HDMI_AUDIO
 extern "C" void pico_config_save_sound_output(int o) { (void)o; }
 #endif
 #ifdef PICO_DUO_XL
-/* The Game screen row (video.cpp g_xl_game_screen): this run only, as the
- * sound output (the flags byte is full). TODO: keep it across launches. */
-extern "C" volatile int g_xl_game_screen;
+/* The Game screen row (video.cpp g_xl_game_screen): kept in our flash
+ * (pico_config_flush, above), as the sound output and the screen mode. */
 extern "C" void pico_config_save_game_screen(int s) { g_xl_game_screen = (s >= 0 && s <= 3) ? s : 0; }
 #endif
+#ifdef PICO_DUO_XL
+extern "C" void pico_config_flush(void) {   /* (the flags are written at once; the rest here) */
+    XlCfg c;
+    xl_cfg_now(c);
+    if (memcmp((const void *)(XIP_BASE + XL_CFG_PHYS), &c, sizeof(c)) == 0) return;   /* unchanged */
+    static uint8_t page[FLASH_PAGE_SIZE];
+    memset(page, 0xFF, sizeof(page));
+    memcpy(page, &c, sizeof(c));
+    const bool parked = pico_hiscore_core1_parked();
+    if (!parked) rp2040.idleOtherCore();
+    pico_audio_suspend();
+    uint32_t irq = save_and_disable_interrupts();
+    pico_flash_erase_program(XL_CFG_PHYS, page, FLASH_PAGE_SIZE);
+    restore_interrupts(irq);
+    pico_audio_resume();
+    if (!parked) rp2040.resumeOtherCore();
+#ifdef PICO_USB_HOST
+    pico_input_flash_written();
+#endif
+    Serial.printf("[cfg] Duo XL settings saved\n");
+}
+#else
 extern "C" void pico_config_flush(void) {}   /* (nothing in flash: the flags are written at once) */
+#endif
 #endif
 extern "C" int  pico_config_volume(void) { return -1; }        /* the Quad keeps it */
 extern "C" void pico_config_save_volume(int pct) { (void)pct; }

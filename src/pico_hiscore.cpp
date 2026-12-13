@@ -181,6 +181,9 @@ static void hs_locate(void) {
 
 static void park_core1(void);
 static volatile bool s_parkReq = false, s_parked = false;   /* core 1 parking (see below) */
+/* pico_config.cpp (Duo XL, its settings written before the restart): core 1
+ * parked by a save already - not to be idled again */
+extern "C" bool pico_hiscore_core1_parked(void) { return s_parked; }
 
 /* ── core 1 state ── */
 enum { HS_OFF, HS_WAIT, HS_RUN };

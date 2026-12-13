@@ -79,6 +79,8 @@ extern "C" bool pico_input_xl_tv_present(void);   /* pico_input.cpp */
 #define XL_LCD_BOTH_HZ 60000000
 #endif
 static bool xl_lcd_game_on = true;                 /* xl_lcd_to_game: the LCD shows the game */
+static bool xl_tv_seen = false;                    /* Auto: a TV answered last time (xl_tv_watch) */
+static void xl_tv_watch(void);
 static uint32_t lcd_step_max = 0;                  /* video_hdmi_wait_vblank: the longest LCD step, us */
 #ifndef XL_LCD_GUARD_US
 #define XL_LCD_GUARD_US 300
@@ -932,6 +934,7 @@ int video_hdmi_wait_vblank(void) {
   uint32_t f;
 #ifdef PICO_DUO_XL
   xl_wait_extras();                             /* the once-a-second numbers: here, after update_screen */
+  if (hdmi_game) xl_tv_watch();                 /* Game screen Auto: HDMI unplugged / plugged in */
 #endif
 #ifdef PICO_DUO_XL
   /* The LCD's work stops XL_LCD_GUARD_US + its longest step before the next
@@ -1974,6 +1977,46 @@ extern "C" void video_xl_quiesce(void) {
 #endif
 }
 
+/* The LCD while the game is on HDMI only. */
+static void xl_lcd_hdmi_note(void) {
+  tft.startWrite();
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.setTextFont(4);
+  tft.setTextSize(1);
+  tft.setTextDatum(MC_DATUM);
+  tft.drawString("Playing on HDMI", tft.width() / 2, tft.height() / 2);
+  tft.setTextDatum(TL_DATUM);
+  tft.endWrite();
+}
+
+/* Game screen Auto, in a game, once a second (video_hdmi_wait_vblank, core
+ * 0 - the expander's I2C is core 0's too): the TV plugged in = HDMI only,
+ * unplugged = the LCD, at once. (A NACK costs ~0.1 ms.) */
+static void xl_tv_watch(void) {
+  static uint32_t at = 0;
+  const uint32_t now = millis();
+  if (g_xl_game_screen != 0 || !lcd_up || !lcd_bands[0] || now - at < 1000) return;
+  at = now;
+  const bool tv = pico_input_xl_tv_present();
+  if (tv == xl_tv_seen) return;
+  if (lcd_y >= 0) { at = now - 900; return; }   /* (an LCD frame going out: again shortly) */
+  xl_tv_seen = tv;
+  if (tv) {                                 /* to HDMI only */
+    xl_lcd_game_on = false;
+    lcd_game_due = false;
+    spi_set_baudrate(spi1, XL_LCD_BOTH_HZ);
+    xl_lcd_hdmi_note();
+  } else {                                  /* to the LCD, at its full rate */
+    spi_set_baudrate(spi1, SPI_FREQUENCY);
+    lcd_band_w[0] = lcd_band_w[1] = -1;      /* (the sides black again: the note goes) */
+    lcd_game_w = -1;
+    xl_lcd_game_on = true;
+  }
+  Serial.printf("[video] Game screen Auto: TV %s - %s\n", tv ? "plugged in" : "unplugged", tv ? "HDMI only" : "the LCD");
+  xl_dbg("[xl] %6lu ms  Game screen Auto: TV %s\n", (unsigned long)now, tv ? "plugged in" : "unplugged");
+}
+
 /* hdmi_game_start (core 0's thread): the canvas is about to go - the LCD
  * keeps its last menu picture until the first game frame. */
 static void xl_lcd_to_game(void) {
@@ -1993,18 +2036,9 @@ static void xl_lcd_to_game(void) {
     const bool tv = gs == 0 ? pico_input_xl_tv_present() : false;
     const bool hdmi_only = gs == 1 || (gs == 0 && tv);
     xl_lcd_game_on = b && !hdmi_only;
+    xl_tv_seen = tv;
     if (lcd_up && (gs == 3 || hdmi_only)) spi_set_baudrate(spi1, XL_LCD_BOTH_HZ);
-    if (lcd_up && hdmi_only) {               /* (the panel idle: lcd_wait_idle above) */
-      tft.startWrite();
-      tft.fillScreen(TFT_BLACK);
-      tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-      tft.setTextFont(4);
-      tft.setTextSize(1);
-      tft.setTextDatum(MC_DATUM);
-      tft.drawString("Playing on HDMI", tft.width() / 2, tft.height() / 2);
-      tft.setTextDatum(TL_DATUM);
-      tft.endWrite();
-    }
+    if (lcd_up && hdmi_only) xl_lcd_hdmi_note();   /* (the panel idle: lcd_wait_idle above) */
     Serial.printf("[video] Game screen %s%s: %s, SPI1 %lu Hz\n", GS[gs],
                   gs == 0 ? (tv ? " (TV found)" : " (no TV)") : "",
                   xl_lcd_game_on ? "LCD on" : "HDMI only", (unsigned long)spi_get_baudrate(spi1));

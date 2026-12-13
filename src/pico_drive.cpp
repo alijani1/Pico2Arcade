@@ -185,7 +185,14 @@ static void format_drive(const char label[11], const char name83[11], const char
     flush_cache();
 }
 
+#ifdef PICO_DUO_XL
+/* Duo XL: MENU / START are on the PCA9555 expander (pins 64 + bit), not
+ * GPIOs - digitalRead never saw them, so the ROM drive couldn't be left */
+extern "C" bool pico_input_pin_low(int p);    /* pico_input.cpp */
+static inline bool pin_low(int p) { return pico_input_pin_low(p); }
+#else
 static inline bool pin_low(int p) { return p >= 0 && digitalRead(p) == LOW; }
+#endif
 
 extern "C" bool pico_drive_requested(void) {
     int f = handoff_flags_read();
@@ -213,6 +220,18 @@ extern "C" void pico_drive_request(void) {
 }
 
 static Adafruit_USBD_MSC s_msc;
+/* The host's Eject (SCSI START STOP UNIT, load_eject with start = 0): the
+ * drive is gone for it - the loop below then restarts into the game list,
+ * as MENU / START do (bench 2026-12-12: an eject did nothing). */
+static volatile bool s_ejected = false;
+static bool drive_start_stop(uint8_t power_condition, bool start, bool load_eject) {
+    (void)power_condition;
+    if (load_eject && !start) {
+        s_msc.setUnitReady(false);
+        s_ejected = true;
+    }
+    return true;
+}
 
 extern "C" void pico_drive_run(void) {
     uint32_t size;
@@ -260,6 +279,7 @@ extern "C" void pico_drive_run(void) {
 #endif
     s_msc.setReadWriteCallback(drive_read, drive_write, drive_flush);
     s_msc.setCapacity(s_sectors, SECTOR);
+    s_msc.setStartStopCallback(drive_start_stop);
     s_msc.setUnitReady(true);
     s_msc.begin();
     TinyUSBDevice.detach();
@@ -318,6 +338,7 @@ extern "C" void pico_drive_run(void) {
 #endif
         if (s_cacheDirty && millis() - s_lastWriteMs > 500) flush_cache();
         if (pin_low(g_pins.menu) || pin_low(g_pins.start)) break;
+        if (s_ejected) { delay(200); break; }     /* (the host's last requests answered first) */
         delay(5);
     }
 
