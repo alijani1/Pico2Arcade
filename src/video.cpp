@@ -82,7 +82,8 @@ static bool xl_lcd_game_on = true;                 /* xl_lcd_to_game: the LCD sh
 static bool xl_tv_seen = false;                    /* Auto: a TV answered last time (xl_tv_watch) */
 /* The LCD's FPS box: two short lines (fps, CPU %), byte-swapped RGB565,
  * made once a second (hdmi_overlay_fps) - it fits the side bar */
-static const int LCD_OV_W = 24, LCD_OV_H = 18;
+static const int LCD_OV_W = 24, LCD_OV_H = 28;    /* (3 lines: game fps, the LCD's own fps "L..", CPU %) */
+static uint32_t xl_lcd_frames_now(void);           /* the LCD's frames so far (below) */
 static uint16_t lcd_ov_px[LCD_OV_W * LCD_OV_H];
 static volatile bool lcd_ov_have = false, lcd_ov_dirty = false;
 static uint32_t xl_gs_toast_until = 0;             /* hdmi_overlay_draw: "Screen: X" till then (Yellow) */
@@ -1131,8 +1132,17 @@ static void hdmi_overlay_fps(float scr_fps, float emu_fps, float load) {
         s.setTextSize(1);
         s.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
         s.setCursor(0, 0);  s.printf("%.0f", emu_fps);
+        /* the LCD's own frames shown in the last second (in Both / LCD, far
+         * fewer than the game's when it can't keep up) */
+        static uint32_t lf_last = 0, lf_at = 0;
+        const uint32_t lf = xl_lcd_frames_now(), lt = millis();
+        const uint32_t lfps = (lf_at && lt != lf_at) ? (lf - lf_last) * 1000u / (lt - lf_at) : 0;
+        lf_last = lf;
+        lf_at = lt;
+        s.setTextColor(lfps >= 30 ? TFT_LIGHTGREY : TFT_YELLOW, TFT_BLACK);
+        s.setCursor(0, 10); s.printf("L%lu", (unsigned long)lfps);
         s.setTextColor(load < 80.0f ? TFT_GREEN : load < 95.0f ? TFT_YELLOW : TFT_RED, TFT_BLACK);
-        s.setCursor(0, 10); s.printf("%.0f%%", load);
+        s.setCursor(0, 20); s.printf("%.0f%%", load);
         memcpy(lcd_ov_px, s.getPointer(), sizeof(lcd_ov_px));   /* (the sprite's: byte-swapped already) */
         s.deleteSprite();
         lcd_ov_have = true;
@@ -1824,6 +1834,7 @@ static volatile bool lcd_canvas_force = true;   /* send the canvas even if uncha
 static uint32_t lcd_menu_at = 0, lcd_canvas_sum = 0;
 static int lcd_band_w[2] = { -1, -1 };      /* the picture width each band buffer's black sides are for */
 static volatile uint32_t lcd_frames = 0, lcd_skipped = 0;
+static uint32_t xl_lcd_frames_now(void) { return lcd_frames; }
 /* The two band buffers (320 x 12 each, 15 KB): no static RAM - with no PSRAM
  * the heap is short when a game loads (Xevious's zip and scratch). In the
  * menus: the part of frame_buf past the canvas (the canvas takes its first
