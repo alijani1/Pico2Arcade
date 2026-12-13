@@ -277,6 +277,68 @@ void video_xl_render_start(void) {
 #endif
 static void xl_hdmi_pins_reset(void);       /* video.cpp, the Duo XL's LCD part */
 static void xl_hdmi_pins(bool on);
+#if XL_DEBUG_UART
+/* The blank-out hunt, 2026-12-13: the restarts (a frame of 9450 us) come with
+ * HDMI sound only - each active line is two DMA transfers then, and the
+ * driver's interrupt has ~40 us (2 headers + 1 line of pixels) before its
+ * ring runs a stale buffer and it restarts the stream - while the line
+ * interrupt gaps (hdmi_line, every 2nd line) never passed 69 us. DMA_IRQ_2 is
+ * at the highest priority: only interrupts off on core 0 (or a bus stall) can
+ * hold it up. Here the driver's handler is wrapped: each entry timed from the
+ * one before (32 us at most: a blanking line); one later than XL_IRQ_LATE_US
+ * keeps where core 0 was when it got in - the stacked PC, the instruction
+ * after the one that let interrupts back on (the ELF names it). */
+#include "hardware/irq.h"
+#ifndef XL_IRQ_LATE_US
+#define XL_IRQ_LATE_US 40
+#endif
+extern "C" { irq_handler_t xl_dma2_orig_c = nullptr; }
+static volatile uint32_t xl_irq_last = 0, xl_irq_late_n = 0, xl_irq_late_us = 0, xl_irq_late_pc = 0,
+                         xl_irq_late_lr = 0, xl_irq_late_ms = 0, xl_irq_gap_max = 0, xl_irq_pend_max = 0,
+                         xl_irq_late_pend = 0;
+extern "C" void __not_in_flash_func(xl_irq_probe)(const uint32_t *frame) {
+  const uint32_t now = timer_hw->timerawl;
+  const uint32_t gap = now - xl_irq_last;
+  xl_irq_last = now;
+  const uint32_t pend = (uint32_t)__builtin_popcount(dma_hw->intr & ((1u << pimoroni::DVHSTX::NUM_AUDIO_CHANS) - 1));
+  if (pend > xl_irq_pend_max) xl_irq_pend_max = pend;
+  if (gap >= 100000) return;                /* (the first, or after a mode change) */
+  if (gap > xl_irq_gap_max) xl_irq_gap_max = gap;
+  if (gap > XL_IRQ_LATE_US) {
+    xl_irq_late_n++;
+    xl_irq_late_us = gap;
+    xl_irq_late_pc = frame[6];              /* (the exception frame: r0-r3, r12, lr, pc, xpsr) */
+    xl_irq_late_lr = frame[5];
+    xl_irq_late_ms = now / 1000;
+    xl_irq_late_pend = pend;
+  }
+}
+extern "C" __attribute__((naked, section(".time_critical.xl_dma2_wrap"))) void xl_dma2_wrap(void) {
+  __asm volatile(
+    "tst lr, #4\n\t"
+    "ite eq\n\t"
+    "mrseq r0, msp\n\t"
+    "mrsne r0, psp\n\t"
+    "push {r0, lr}\n\t"
+    "bl xl_irq_probe\n\t"
+    "pop {r0, lr}\n\t"
+    "ldr r1, =xl_dma2_orig_c\n\t"
+    "ldr r1, [r1]\n\t"
+    "bx r1\n\t"
+    ".ltorg\n\t");
+}
+/* After each hdmi.init (xl_timing_to_ram): the driver's handler, wrapped */
+static void xl_irq_wrap(void) {
+  const irq_handler_t cur = irq_get_exclusive_handler(DMA_IRQ_2);
+  if (!cur || cur == xl_dma2_wrap) return;
+  const uint32_t s = save_and_disable_interrupts();
+  irq_remove_handler(DMA_IRQ_2, cur);
+  xl_dma2_orig_c = cur;
+  irq_set_exclusive_handler(DMA_IRQ_2, xl_dma2_wrap);
+  xl_irq_last = timer_hw->timerawl - 200000;  /* (the next entry: not timed) */
+  restore_interrupts(s);
+}
+#endif
 static void xl_timing_to_ram(void) {
   bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_DMA_W_BITS | BUSCTRL_BUS_PRIORITY_DMA_R_BITS;
   for (int i = 12; i <= 19; ++i) {
@@ -285,6 +347,9 @@ static void xl_timing_to_ram(void) {
     gpio_set_slew_rate(i, XL_HSTX_SLEW_FAST ? GPIO_SLEW_RATE_FAST : GPIO_SLEW_RATE_SLOW);
   }
   xl_hdmi_pins_reset();                     /* (the driver's start gave the pins to the HSTX again) */
+#if XL_DEBUG_UART
+  xl_irq_wrap();
+#endif
   const struct dvi_timing *t = hdmi.*xl_member(xl_timing_tag());
   if (!t || t == &xl_timing_ram) return;
   xl_timing_ram = *t;
@@ -2458,6 +2523,18 @@ static void xl_hdmi_watch(void) {
       saves = g_hs_saves;
     }
   }
+#if XL_DEBUG_UART
+  {
+    static uint32_t late_seen = 0;
+    const uint32_t n = xl_irq_late_n;
+    if (n != late_seen) {
+      late_seen = n;
+      xl_dbg("[xl] %6lu ms  HDMI interrupt %lu us after the one before (%lu so far, %lu transfers done waiting) - "
+             "core 0 was at %08lx (lr %08lx)\n", (unsigned long)xl_irq_late_ms, (unsigned long)xl_irq_late_us,
+             (unsigned long)n, (unsigned long)xl_irq_late_pend, (unsigned long)xl_irq_late_pc, (unsigned long)xl_irq_late_lr);
+    }
+  }
+#endif
   {
     static uint32_t odd_seen = 0;
     static const char *const GS[4] = { "Auto", "HDMI", "LCD", "Both" };
@@ -3055,6 +3132,13 @@ void Video::fps_stats_tick(void) {
                (unsigned long)now, (unsigned long)xl_gap_max, (unsigned long)xl_gap_n, XL_GAP_US, (unsigned long)xl_odd_n,
                (unsigned long)xl_fifo_min, (unsigned long)xl_fifo_empty,
                (unsigned long)(pico_input_usb_info() >> 8) & 0xFF);
+#if XL_DEBUG_UART
+      xl_dbg("[xl] %6lu ms  10 s: the driver's DMA interrupt: gap %lu us at most, %lu late (> %d us) so far, "
+             "%lu transfers done waiting at most\n", (unsigned long)now, (unsigned long)xl_irq_gap_max,
+             (unsigned long)xl_irq_late_n, XL_IRQ_LATE_US, (unsigned long)xl_irq_pend_max);
+      xl_irq_gap_max = 0;
+      xl_irq_pend_max = 0;
+#endif
       xl_gap_max = 0;
       xl_fifo_min = 0xFF;
       xl_fifo_empty = 0;
