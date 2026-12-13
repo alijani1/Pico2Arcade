@@ -517,6 +517,54 @@ the host firmware; they last across a power-off once the host saves them
 everything it covers (Smooth), the 2x2 at its centre (Sharp) or the centre
 pixel (Drop). Saved in the settings sector.
 
+### Duo Ultimate XL: HDMI and USB
+
+The `duo_xl` build drives the ST7789 LCD and HDMI (Pimoroni's dvhstx, in
+scanline mode) at once, with HDMI sound. What it took to get a stable
+picture (Dec 2026):
+
+- **No interrupts off for more than ~40 µs on core 0.** dvhstx feeds the
+  HSTX from 4 DMA channels re-armed by its DMA interrupt (on core 0, highest
+  priority). An active line is two transfers (the header with its data
+  island, then the pixels), so with sound on the interrupt has about 40 µs
+  (about 63 µs without sound) before the ring runs dry. Then the driver's
+  `restart_stream()` starts the frame over and the TV blanks for a moment.
+  The frame count stays at about 60 a second, so the count alone can't show
+  a restart; the frame's length can (the debug build's "odd frames").
+  arduino-pico's `malloc`, `calloc`, `free` and `mallinfo` all run with
+  interrupts off (`malloc-lock.cpp`). That means a heap call anywhere on
+  core 0, at any time, risks a blank:
+  - the LCD's FPS box sprite was made and deleted every second; it's now made
+    once and kept (`calloc` zeroes the buffer with interrupts off: up to
+    66 µs);
+  - `Serial.printf` takes a line longer than 63 characters from the heap
+    (`new[]` / `delete[]`), so periodic lines are made with `snprintf` on the
+    stack and sent with `Serial.print`;
+  - `rp2040.getFreeHeap()` is `mallinfo()`: it's not used in anything
+    periodic.
+- **HDMI pins at 8 mA** (`XL_HSTX_DRIVE_MA`; dvhstx leaves them at 4 mA):
+  with a 5 m cable the TV lost the picture several times a game at 4 mA.
+- **The HDMI timing table in RAM** (read by the line interrupt every line,
+  from flash it stalls behind the emulator's XIP misses), and **DMA first
+  on the bus**.
+- **LCD next to HDMI**: SPI1 at 60 MHz in Both (`XL_LCD_BOTH_HZ`), HDMI's pins
+  off when the Game screen is LCD (or Auto with no TV). The menus follow
+  the Game screen row too.
+- **No flash write while a USB device is on, when the game starts in the same
+  boot.** A flash write holds interrupts and the USB host's core still for
+  tens of ms. USB devices suspend after 3 ms of an idle bus, and some pads
+  never wake. The other boards power-cycle the USB ports after a write. The
+  XL doesn't (its rev-1 board browned out when 5 V came back), so the game
+  list's settings are written when the game is left, just before the
+  restart.
+
+Debug build: `PLATFORMIO_BUILD_FLAGS="-DXL_DEBUG_UART=1" pio run -e duo_xl`
+logs to the debug UART (DB9 port 1 pin 1, 115200). It logs each stream
+restart, the late driver interrupts before it (where core 0 was: look the
+PC up with `arm-none-eabi-addr2line`), the USB pads coming and going, and
+flash writes. The split tests `-DXL_HDMI_NO_AUDIO=1` and
+`-DXL_HDMI_SILENT_AUDIO=1` are left in.
+
 ### Zip → memory pipeline
 
 Each game has a `*_runtime.cpp` file with a `runtime_load_<game>()`
