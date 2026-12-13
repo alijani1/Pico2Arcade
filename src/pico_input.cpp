@@ -42,6 +42,16 @@ static inline bool pin_low(int p) {
 extern "C" void video_xl_service(void);
 /* video.cpp (hdmi_begin): an expander button held at power-on */
 extern "C" bool pico_input_xl_held(int bit) { return xl_expRead((uint8_t)bit) == 0; }
+/* A TV on the HDMI port (core 0, I2C0 - the expander's bus): its EDID at
+ * 0x50 answers on the DDC lines (the board's BSS138 shifter to GPIO 20 / 21;
+ * the hot-plug pin goes to the ESP32-C3 only). video.cpp: Game screen Auto. */
+extern "C" bool pico_input_xl_tv_present(void) {
+    if (!(i2c_get_hw(XL_I2C)->enable & 1u)) return false;
+    uint8_t b;
+    for (int i = 0; i < 2; i++)                  /* (twice: a TV waking its DDC) */
+        if (i2c_read_timeout_us(XL_I2C, 0x50, &b, 1, false, XL_I2C_TIMEOUT_US) == 1) return true;
+    return false;
+}
 #else
 static inline bool pin_low(int p) { return p >= 0 && digitalRead(p) == LOW; }
 #endif

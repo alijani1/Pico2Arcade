@@ -66,6 +66,19 @@ static bool lcd_step(void);
 static volatile bool lcd_worked = false;           /* lcd_step made a band this time */
 static Video *volatile xl_stats_video = nullptr;   /* Video::write: the once-a-second numbers are due */
 static void xl_wait_extras(void);
+/* The menu's Game screen row (pico_config.cpp pad[2]): 0 Auto - a TV on the
+ * HDMI port (its EDID answers: pico_input_xl_tv_present) = the game on HDMI
+ * only, else on the LCD only (SPI1 at SPI_FREQUENCY); 1 HDMI only; 2 LCD
+ * only; 3 both, the LCD at XL_LCD_BOTH_HZ. (Bench 2026-12-12: with the LCD
+ * sent whole every 2nd frame at 120 MHz HDMI showed garbled lines and lost
+ * sync; at 60 MHz nearly clean; with no LCD in the game clean. Weaker LCD
+ * pins at 120 MHz didn't help: it follows the rate.) */
+extern "C" { volatile int g_xl_game_screen = 0; }
+extern "C" bool pico_input_xl_tv_present(void);   /* pico_input.cpp */
+#ifndef XL_LCD_BOTH_HZ
+#define XL_LCD_BOTH_HZ 60000000
+#endif
+static bool xl_lcd_game_on = true;                 /* xl_lcd_to_game: the LCD shows the game */
 static uint32_t lcd_step_max = 0;                  /* video_hdmi_wait_vblank: the longest LCD step, us */
 #ifndef XL_LCD_GUARD_US
 #define XL_LCD_GUARD_US 300
@@ -178,6 +191,9 @@ static void xl_wait_extras(void) {
   Video *v = xl_stats_video;
   if (!v) return;
   xl_stats_video = nullptr;
+#if defined(XL_STATS) && !XL_STATS
+  return;                                   /* (a test, -DXL_STATS=0: no numbers - do the blank-outs follow them?) */
+#endif
   const uint32_t t0 = time_us_32();
   v->xl_stats_tick();
   const uint32_t d = time_us_32() - t0;
@@ -1717,6 +1733,7 @@ static void PICO_HOT_RAM(lcd_make_canvas)(uint16_t *buf, int y0, const uint8_t *
 
 /* ... or the game: rows y0.. of the scaled picture - lcd_w wide (the picture
  * only), or 320 with black sides (lcd_w = LCD_W, clearing them). */
+static const int LCD_OV_X = 2, LCD_OV_Y = 2;     /* the overlay box on the LCD */
 static void PICO_HOT_RAM(lcd_make_game)(uint16_t *buf, int y0, int k) {
   const int w = wide_w;
   int x = 0;
@@ -1731,6 +1748,22 @@ static void PICO_HOT_RAM(lcd_make_game)(uint16_t *buf, int y0, int k) {
   }
   for (int r = 0; r < LCD_BAND; r++)
     wide_scale_rows(frame_buf, buf + r * lcd_w + x, y0 + r, y0 + r + 1);
+  /* the overlay box (Show FPS, Scale / Width), as on HDMI but 1 x 1 at the
+   * panel's top left (ov_buf is plain RGB565, the band byte-swapped); gone:
+   * the sides are cleared again (lcd_band_w) */
+  static bool ov_was = false;
+  if (ov_was && !ov_show) lcd_band_w[0] = lcd_band_w[1] = -1;
+  ov_was = ov_show;
+  if (ov_show && y0 < LCD_OV_Y + OV_H) {
+    const uint16_t *ov = ov_front;
+    for (int r = 0; r < LCD_BAND; r++) {
+      const int oy = y0 + r - LCD_OV_Y;
+      if (oy < 0 || oy >= OV_H) continue;
+      uint16_t *d = buf + r * lcd_w + LCD_OV_X;
+      const uint16_t *s = ov + oy * OV_W;
+      for (int i = 0; i < OV_W && LCD_OV_X + i < lcd_w; i++) d[i] = __builtin_bswap16(s[i]);
+    }
+  }
 }
 
 static void PICO_HOT_RAM(lcd_make)(int k, int y0) {
@@ -1953,6 +1986,32 @@ static void xl_lcd_to_game(void) {
   lcd_band_w[0] = lcd_band_w[1] = -1;
   lcd_game_w = -1;
   if (!b) Serial.println("[video] LCD: no 15 KB for its band buffers - the game on HDMI only");
+  /* the Game screen row (g_xl_game_screen, above) */
+  {
+    static const char *const GS[4] = { "Auto", "HDMI", "LCD", "Both" };
+    const int gs = (g_xl_game_screen >= 0 && g_xl_game_screen <= 3) ? g_xl_game_screen : 0;
+    const bool tv = gs == 0 ? pico_input_xl_tv_present() : false;
+    const bool hdmi_only = gs == 1 || (gs == 0 && tv);
+    xl_lcd_game_on = b && !hdmi_only;
+    if (lcd_up && (gs == 3 || hdmi_only)) spi_set_baudrate(spi1, XL_LCD_BOTH_HZ);
+    if (lcd_up && hdmi_only) {               /* (the panel idle: lcd_wait_idle above) */
+      tft.startWrite();
+      tft.fillScreen(TFT_BLACK);
+      tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+      tft.setTextFont(4);
+      tft.setTextSize(1);
+      tft.setTextDatum(MC_DATUM);
+      tft.drawString("Playing on HDMI", tft.width() / 2, tft.height() / 2);
+      tft.setTextDatum(TL_DATUM);
+      tft.endWrite();
+    }
+    Serial.printf("[video] Game screen %s%s: %s, SPI1 %lu Hz\n", GS[gs],
+                  gs == 0 ? (tv ? " (TV found)" : " (no TV)") : "",
+                  xl_lcd_game_on ? "LCD on" : "HDMI only", (unsigned long)spi_get_baudrate(spi1));
+    xl_dbg("[xl] %6lu ms  Game screen %s%s: %s, SPI1 %lu Hz\n", (unsigned long)millis(), GS[gs],
+           gs == 0 ? (tv ? " (TV found)" : " (no TV)") : "",
+           xl_lcd_game_on ? "LCD on" : "HDMI only", (unsigned long)spi_get_baudrate(spi1));
+  }
   xl_dbg("[xl] %6lu ms  game start, LCD buffers %s, heap %d\n", (unsigned long)millis(),
          b ? "on the heap" : "NONE (HDMI only)", rp2040.getFreeHeap());
 }
@@ -1960,17 +2019,14 @@ static void xl_lcd_to_game(void) {
 /* Video::write, a finished game frame (core 0): the render is over; every
  * XL_LCD_FRAME_DIV-th frame to the LCD, if the one before has gone out (else
  * skipped). */
-/* (A test, -DXL_LCD_IN_GAME=0: the LCD keeps its last menu picture in a
+/* (Now the Game screen row, xl_lcd_game_on; first a test, -DXL_LCD_IN_GAME=0: the LCD keeps its last menu picture in a
  * game - HDMI lost sync and showed garbled lines only in games, with the
  * firmware's timing clean (bench 2026-12-12); in a game the LCD's SPI runs
  * at 120 MHz all the time, its clock on GPIO 10 next to the HSTX pins 12-19.) */
-#ifndef XL_LCD_IN_GAME
-#define XL_LCD_IN_GAME 1
-#endif
 static void xl_lcd_frame_done(void) {
   static uint32_t n = 0;
   lcd_render_busy = false;
-  if (!XL_LCD_IN_GAME) return;
+  if (!xl_lcd_game_on) return;
   if (++n % XL_LCD_FRAME_DIV) return;
   if (lcd_y < 0 && !lcd_game_due) lcd_game_due = true;
   else lcd_skipped++;

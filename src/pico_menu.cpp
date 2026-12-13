@@ -207,7 +207,7 @@ static void set_volume(int v) {
 /* Menu rows: available games, then (landscape builds) the display
  * toggle, the FPS-overlay toggle, (flash boards) ROM Drive, Volume, then
  * Exit. Row kinds are derived from the row index. */
-enum RowKind { ROW_GAME, ROW_DISPLAY, ROW_SCALE, ROW_STRETCH, ROW_FPS, ROW_DRIVE, ROW_VOLUME, ROW_EXIT, ROW_SCREEN, ROW_SOUND };   /* (ROW_SOUND: the Fruit Jam's sound output) */   /* (ROW_SCREEN: HDMI, last so the others keep their values) */
+enum RowKind { ROW_GAME, ROW_DISPLAY, ROW_SCALE, ROW_STRETCH, ROW_FPS, ROW_DRIVE, ROW_VOLUME, ROW_EXIT, ROW_SCREEN, ROW_SOUND, ROW_GAME_SCREEN };   /* (ROW_GAME_SCREEN: the Duo XL's HDMI / LCD in a game) */   /* (ROW_SOUND: the Fruit Jam's sound output) */   /* (ROW_SCREEN: HDMI, last so the others keep their values) */
 #ifdef PICO_HDMI
 extern "C" int video_hdmi_mode(void);                /* video.cpp: the Screen row (try_screen_mode below) */
 extern "C" int video_hdmi_modes(void);
@@ -218,6 +218,10 @@ extern "C" int video_hdmi_height(int step);
 extern "C" bool video_hdmi_take_mode_key(void);      /* serial key m pressed (once) */
 extern "C" void pico_config_save_sound_output(int o);   /* pico_config.cpp: the Sound row */
 extern "C" void pico_config_flush(void);              /* pico_config.cpp: write the settings now */
+#ifdef PICO_DUO_XL
+extern "C" volatile int g_xl_game_screen;            /* video.cpp: the Game screen row */
+extern "C" void pico_config_save_game_screen(int s);  /* pico_config.cpp */
+#endif
 #include "pico_audio.h"                              /* the Sound row: pico_audio_*_sound_output */
 #endif
 /* The list's fonts: HDMI (Fruit Jam) uses TFT_eSPI's Font 2 (rows) and Font 4
@@ -251,7 +255,11 @@ extern "C" volatile int g_stretch;        /* video.cpp */
 extern "C" void pico_config_save_stretch(int idx);
 #endif
 #if defined(MENU_STRETCH_ROW) && !defined(MENU_DISPLAY_TOGGLE)
+#ifdef PICO_DUO_XL
+static const int SETTING_ROWS_BASE = 6;   /* Screen, Scale, Width, Show FPS, Sound, Game screen */
+#else
 static const int SETTING_ROWS_BASE = 5;   /* Screen, Scale, Width, Show FPS, Sound (HDMI: no Display row) */
+#endif
 #elif defined(MENU_STRETCH_ROW)
 static const int SETTING_ROWS_BASE = 4;   /* Display, Scale, Width, Show FPS */
 #elif defined(MENU_SCALE_ROW)
@@ -291,6 +299,10 @@ static RowKind row_kind(int row) {
 #endif
 #ifdef A8_HDMI_AUDIO
     if (row == 0) return ROW_SOUND;
+    row--;
+#endif
+#ifdef PICO_DUO_XL
+    if (row == 0) return ROW_GAME_SCREEN;
     row--;
 #endif
     if (row == 0) return ROW_FPS;
@@ -475,6 +487,14 @@ static void draw_row(TFT_eSPI &tft, int i, int sel) {
         static const char *const OUT[5] = { "Auto", "Headphones", "Speaker", "Both", "HDMI" };
         const int o = pico_audio_get_sound_output();
         snprintf(label, sizeof(label), "Sound: %s", OUT[(o >= 0 && o < 5) ? o : 0]);
+        break;
+      }
+#endif
+#ifdef PICO_DUO_XL
+      case ROW_GAME_SCREEN: {
+        static const char *const GS[4] = { "Auto", "HDMI", "LCD", "Both" };
+        const int s = g_xl_game_screen;
+        snprintf(label, sizeof(label), "Game screen: %s", GS[(s >= 0 && s < 4) ? s : 0]);
         break;
       }
 #endif
@@ -952,6 +972,11 @@ extern "C" void pico_menu_pick_and_load(void) {
             pico_config_save_sound_output(o);
             break;
           }
+#endif
+#ifdef PICO_DUO_XL
+          case ROW_GAME_SCREEN:  /* Auto -> HDMI -> LCD -> Both -> Auto (saved) */
+            pico_config_save_game_screen((g_xl_game_screen + 1) % 4);
+            break;
 #endif
           case ROW_FPS:
             pico_config_save_show_fps(!g_show_fps);

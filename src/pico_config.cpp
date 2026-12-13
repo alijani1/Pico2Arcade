@@ -103,6 +103,12 @@ extern "C" void pico_config_save_hdmi_mode(int m) { g_hdmi_mode = m; }
 #ifdef A8_HDMI_AUDIO
 extern "C" void pico_config_save_sound_output(int o) { (void)o; }
 #endif
+#ifdef PICO_DUO_XL
+/* The Game screen row (video.cpp g_xl_game_screen): this run only, as the
+ * sound output (the flags byte is full). TODO: keep it across launches. */
+extern "C" volatile int g_xl_game_screen;
+extern "C" void pico_config_save_game_screen(int s) { g_xl_game_screen = (s >= 0 && s <= 3) ? s : 0; }
+#endif
 extern "C" void pico_config_flush(void) {}   /* (nothing in flash: the flags are written at once) */
 #endif
 extern "C" int  pico_config_volume(void) { return -1; }        /* the Quad keeps it */
