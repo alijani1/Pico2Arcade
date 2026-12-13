@@ -293,9 +293,11 @@ static void xl_hdmi_pins(bool on);
 #define XL_IRQ_LATE_US 40
 #endif
 extern "C" { irq_handler_t xl_dma2_orig_c = nullptr; }
-static volatile uint32_t xl_irq_last = 0, xl_irq_late_n = 0, xl_irq_late_us = 0, xl_irq_late_pc = 0,
-                         xl_irq_late_lr = 0, xl_irq_late_ms = 0, xl_irq_gap_max = 0, xl_irq_pend_max = 0,
-                         xl_irq_late_pend = 0;
+static volatile uint32_t xl_irq_last = 0, xl_irq_late_n = 0, xl_irq_gap_max = 0, xl_irq_pend_max = 0;
+/* the last 16 late entries (a ring: printed when a restart is seen, so the
+ * log's own output - a late entry too, xl_uart_puts - comes after them) */
+struct XlLate { uint32_t us, pc, lr, ms, pend; };
+static XlLate xl_late_ring[16];
 extern "C" void __not_in_flash_func(xl_irq_probe)(const uint32_t *frame) {
   const uint32_t now = timer_hw->timerawl;
   const uint32_t gap = now - xl_irq_last;
@@ -305,12 +307,13 @@ extern "C" void __not_in_flash_func(xl_irq_probe)(const uint32_t *frame) {
   if (gap >= 100000) return;                /* (the first, or after a mode change) */
   if (gap > xl_irq_gap_max) xl_irq_gap_max = gap;
   if (gap > XL_IRQ_LATE_US) {
+    XlLate &e = xl_late_ring[xl_irq_late_n & 15];
+    e.us = gap;
+    e.pc = frame[6];                        /* (the exception frame: r0-r3, r12, lr, pc, xpsr) */
+    e.lr = frame[5];
+    e.ms = now / 1000;
+    e.pend = pend;
     xl_irq_late_n++;
-    xl_irq_late_us = gap;
-    xl_irq_late_pc = frame[6];              /* (the exception frame: r0-r3, r12, lr, pc, xpsr) */
-    xl_irq_late_lr = frame[5];
-    xl_irq_late_ms = now / 1000;
-    xl_irq_late_pend = pend;
   }
 }
 extern "C" __attribute__((naked, section(".time_critical.xl_dma2_wrap"))) void xl_dma2_wrap(void) {
@@ -2534,18 +2537,6 @@ static void xl_hdmi_watch(void) {
       saves = g_hs_saves;
     }
   }
-#if XL_DEBUG_UART
-  {
-    static uint32_t late_seen = 0;
-    const uint32_t n = xl_irq_late_n;
-    if (n != late_seen) {
-      late_seen = n;
-      xl_dbg("[xl] %6lu ms  HDMI interrupt %lu us after the one before (%lu so far, %lu transfers done waiting) - "
-             "core 0 was at %08lx (lr %08lx)\n", (unsigned long)xl_irq_late_ms, (unsigned long)xl_irq_late_us,
-             (unsigned long)n, (unsigned long)xl_irq_late_pend, (unsigned long)xl_irq_late_pc, (unsigned long)xl_irq_late_lr);
-    }
-  }
-#endif
   {
     static uint32_t odd_seen = 0;
     static const char *const GS[4] = { "Auto", "HDMI", "LCD", "Both" };
@@ -2558,6 +2549,20 @@ static void xl_hdmi_watch(void) {
              (unsigned long)xl_odd_ms, (unsigned long)xl_odd_us, (unsigned long)xl_odd_prev, (unsigned long)n,
              (unsigned long)xl_odd_row, xl_odd_lcd ? "going" : "idle", xl_odd_emu ? "busy" : "idle",
              hdmi_game ? GS[gs] : "menu", xl_probe_ms ? (long)(xl_odd_ms - xl_probe_ms) : -1L, (unsigned long)xl_probe_us);
+#if XL_DEBUG_UART
+      /* the late driver interrupts before it (the last 16, oldest first) */
+      static uint32_t late_shown = 0;
+      const uint32_t ln = xl_irq_late_n;
+      uint32_t from = ln > 16 ? ln - 16 : 0;
+      if (from < late_shown) from = late_shown;
+      for (uint32_t i = from; i < ln; i++) {
+        const XlLate e = xl_late_ring[i & 15];
+        xl_dbg("[xl] %6lu ms    late HDMI interrupt #%lu: %lu us after the one before, %lu transfers done waiting - "
+               "core 0 at %08lx (lr %08lx)\n", (unsigned long)e.ms, (unsigned long)(i + 1), (unsigned long)e.us,
+               (unsigned long)e.pend, (unsigned long)e.pc, (unsigned long)e.lr);
+      }
+      late_shown = ln;
+#endif
     }
   }
   static uint32_t seen = 0;
