@@ -916,7 +916,17 @@ TIMEPLT_END
 
 #ifdef ENABLE_XEVIOUS
 XEVIOUS_BEGIN
+#ifdef PICO_HDMI
+  /* as Dig Dug: the emulator's frame done, the snapshot, the next frame
+   * started, then the render from the snapshot */
+  if (hdmi_fast_until == 2)
+    for (uint32_t w0 = micros(); g_emu_busy && micros() - w0 < 5000; ) tight_loop_contents();
+#endif
   xevious_prepare_frame();
+#ifdef PICO_HDMI
+  hdmi_emu_go(hdmi_vblanks);
+  emu_started = true;
+#endif
 XEVIOUS_END
 #endif
 

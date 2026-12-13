@@ -326,7 +326,24 @@ static inline void xevious_push_sprite(unsigned short code, unsigned char color,
   sprite[active_sprites++] = s;
 }
 
+/* Pico2Arcade, HDMI: the text / ground colour and video RAM (0x2000-0x3fff,
+ * 8 KB) and the scroll registers as at the frame's start - the render draws
+ * this copy while the emulator runs the next frame (galagino.cpp
+ * update_screen), as Dig Dug (bench 2026-12-13: tearing in Xevious on the
+ * Duo XL). Taken from the heap at the first frame (none: the live RAM). */
+static unsigned char *xev_vram = nullptr;              /* the copy, 0x2000 bytes */
+static const unsigned char *xev_vbase = nullptr;       /* "memory" for the render: the copy - 0x2000 */
+static unsigned short xev_scroll_frame[4];
+
 static inline void xevious_prepare_frame(void) {
+  if (!xev_vram) xev_vram = (unsigned char *)malloc(0x2000);
+  if (xev_vram) {
+    memcpy(xev_vram, memory + XEV_FGCOLOR, 0x2000);
+    xev_vbase = xev_vram - XEV_FGCOLOR;
+  } else {
+    xev_vbase = memory;
+  }
+  for (int i = 0; i < 4; i++) xev_scroll_frame[i] = xevious_scroll[i];
   active_sprites = 0;
   const unsigned char *sr1 = memory + XEV_SR1 + 0x780;
   const unsigned char *sr2 = memory + XEV_SR2 + 0x780;
@@ -390,12 +407,13 @@ static inline void xevious_blit_sprite(short row, unsigned char s) {
  * text -32/-18). Tile bitmaps are pre-rotated: row = MAME x within the
  * tile, bit = MAME y. Drawn per scanline in runs of up to 8 pixels. */
 static inline void PICO_HOT_RAM(xevious_blit_tilemap_row)(short row, unsigned char bg) {   /* (Fruit Jam: RAM, as render_line) */
-  unsigned short scrollx = bg ? xevious_scroll[0] : xevious_scroll[1];
-  unsigned short scrolly = bg ? xevious_scroll[2] : xevious_scroll[3];
+  unsigned short scrollx = bg ? xev_scroll_frame[0] : xev_scroll_frame[1];   /* (the frame's: xevious_prepare_frame) */
+  unsigned short scrolly = bg ? xev_scroll_frame[2] : xev_scroll_frame[3];
   short dx = bg ? -20 : -32;
   short dy = bg ? -16 : -18;
-  const unsigned char *videoram = memory + (bg ? XEV_BGVIDEO : XEV_FGVIDEO);
-  const unsigned char *colorram = memory + (bg ? XEV_BGCOLOR : XEV_FGCOLOR);
+  const unsigned char *vb = xev_vbase ? xev_vbase : memory;
+  const unsigned char *videoram = vb + (bg ? XEV_BGVIDEO : XEV_FGVIDEO);
+  const unsigned char *colorram = vb + (bg ? XEV_BGCOLOR : XEV_FGCOLOR);
 
   for(unsigned char ry = 0; ry < 8; ry++) {
     unsigned short mame_x = (unsigned short)(row * 8 + ry + scrollx - dx) & 0x1ff;
