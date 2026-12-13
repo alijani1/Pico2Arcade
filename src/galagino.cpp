@@ -812,9 +812,31 @@ int video_hdmi_emu_frames(int vblanks);   /* video.cpp */
 extern "C" uint32_t __pico_notify_pending(void);   /* pico_freertos_stubs.c */
 unsigned short *video_hdmi_strip(int row);   /* video.cpp: tile row row (8 lines) of its frame buffer, or null */
 #endif
+#ifdef PICO_HDMI
+/* HDMI: let the emulator run the next game frame(s) (update_screen).
+ * Fast start: for the game's first 5 s the emulator runs as fast as core 1
+ * allows (kept 3 frames ahead), so boot / test screens go by quickly -
+ * Xevious's render-heavy test screens had it at ~48 fps for seconds; the
+ * sound is muted meanwhile (sped up, it would be noise). Then the game's
+ * 60 Hz, a frame for every HDMI frame gone by (one not drawn keeps the
+ * game's speed). */
+static uint32_t hdmi_fast_until = 0;
+extern "C" volatile unsigned long g_emu_busy;   /* emulation.c: core 1 is running a frame */
+static void hdmi_emu_go(int hdmi_vblanks) {
+  if (!hdmi_fast_until) { hdmi_fast_until = (millis() + 5000) | 1; pico_audio_amp_off(); }
+  if (hdmi_fast_until != 2 && (int32_t)(hdmi_fast_until - millis()) > 0) {
+    while (__pico_notify_pending() < 3) xTaskNotifyGive(emulationtask);
+  } else {
+    if (hdmi_fast_until != 2) { hdmi_fast_until = 2; pico_audio_amp_on(); }
+    for (int n = video_hdmi_emu_frames(hdmi_vblanks); n > 0; n--) xTaskNotifyGive(emulationtask);
+  }
+}
+#endif
+
 void update_screen(void) {
 #ifdef PICO_HDMI
   const int hdmi_vblanks = video_hdmi_wait_vblank();   /* each frame from the HDMI vertical blank (see below) */
+  bool emu_started = false;   /* (Dig Dug: the emulator started before the render - its snapshot) */
 #endif
   uint32_t t0 = micros();
   // Start of this two-frame video cycle (see the half-rate pacing below).
@@ -847,7 +869,18 @@ FROGGER_END
 
 #ifdef ENABLE_DIGDUG
 DIGDUG_BEGIN
+#ifdef PICO_HDMI
+  /* the emulator's frame done (it should be: started at the last frame's
+   * start), then the snapshot (digdug_prepare_frame), then the next frame
+   * on core 1 while core 0 renders the snapshot */
+  if (hdmi_fast_until == 2)
+    for (uint32_t w0 = micros(); g_emu_busy && micros() - w0 < 5000; ) tight_loop_contents();
+#endif
   digdug_prepare_frame();
+#ifdef PICO_HDMI
+  hdmi_emu_go(hdmi_vblanks);
+  emu_started = true;
+#endif
 DIGDUG_END
 #endif
 
@@ -929,20 +962,8 @@ XEVIOUS_END
 #endif
   /* (one 60 Hz game frame per HDMI frame; in the 50 / 70 Hz modes now and
    * then two / none, so the game keeps its speed: video_hdmi_emu_frames) */
-  /* Fast start: for the game's first 5 s the emulator runs as fast as core 1
-   * allows (kept 3 frames ahead), so boot / test screens go by quickly -
-   * Xevious's render-heavy test screens had it at ~48 fps for seconds; the
-   * sound is muted meanwhile (sped up, it would be noise). Then the game's
-   * 60 Hz, a frame for every HDMI frame gone by (one not drawn keeps the
-   * game's speed). */
-  static uint32_t fast_until = 0;
-  if (!fast_until) { fast_until = (millis() + 5000) | 1; pico_audio_amp_off(); }
-  if (fast_until != 2 && (int32_t)(fast_until - millis()) > 0) {
-    while (__pico_notify_pending() < 3) xTaskNotifyGive(emulationtask);
-  } else {
-    if (fast_until != 2) { fast_until = 2; pico_audio_amp_on(); }
-    for (int n = video_hdmi_emu_frames(hdmi_vblanks); n > 0; n--) xTaskNotifyGive(emulationtask);
-  }
+  /* (Fast start: see hdmi_emu_go, above update_screen) */
+  if (!emu_started) hdmi_emu_go(hdmi_vblanks);
   (void)frame_base;
 #elif defined(VIDEO_HALF_RATE)
   // render and transmit screen in two halfs as the display

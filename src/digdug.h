@@ -169,8 +169,20 @@ static inline void digdug_run_frame(void) {
 
 unsigned char digdug_video_latch = 0x00;
 
+/* Pico2Arcade, HDMI: the characters (memory 0x000-0x3ff) and the video latch
+ * as at the frame's start - the render draws from this copy while the
+ * emulator already runs the next frame (galagino.cpp update_screen,
+ * digdug_snapshot_frame). Dig Dug's render draws every pixel of two layers
+ * (~14 ms on the Duo XL, bench 2026-12-12): rendered after the emulator's
+ * frame, as the other games, the two no longer fit in one 16.7 ms frame and
+ * the render drew memory the emulator was changing - tearing. */
+static unsigned char digdug_vram[0x400];
+static unsigned char digdug_latch_frame = 0;
+
 static inline void digdug_prepare_frame(void) {
   // Do all the preparations to render a screen.
+  memcpy(digdug_vram, memory, sizeof(digdug_vram));
+  digdug_latch_frame = digdug_video_latch;
   
   /* preprocess sprites */
   active_sprites = 0;
@@ -258,6 +270,7 @@ static inline void digdug_prepare_frame(void) {
 // digdug has two layers, a playfield and characters
 static inline void digdug_blit_tile(short row, char col) {
   unsigned short addr = tileaddr[row][col];
+  const unsigned char latch = digdug_latch_frame;   /* (the frame's: digdug_prepare_frame) */
     
   // the playfield rom contains four playfields.
   // 0: normal one
@@ -265,35 +278,49 @@ static inline void digdug_blit_tile(short row, char col) {
   // 2: funny logo
   // 3: monocolor
 
-  unsigned char chr = digdug_playfield[addr + (digdug_video_latch&3)*0x400];
+  unsigned char chr = digdug_playfield[addr + (latch&3)*0x400];
   unsigned char color = chr >> 4;
   const unsigned short *tile = dd1_11[chr];   // playfield
 
   // colorprom contains 4*16 color groups
   const unsigned short *colors =
-    digdug_colormap_tiles[(digdug_video_latch&0x30)+color];
+    digdug_colormap_tiles[(latch&0x30)+color];
 
-  chr = memory[addr];
+  chr = digdug_vram[addr];
   // upper four bits point directly into the colormap
   const unsigned short *fgtile = dd1_9[chr & 0x7f];
   unsigned short fgcol = ((unsigned short*)digdug_colormaps)
     [((chr >> 4) & 0x0e) | ((chr >> 3) & 2)];
 
   // this mode is never used in digdug
-  if(digdug_video_latch & 4)
+  if(latch & 4)
     fgcol = ((unsigned short*)digdug_colormaps)[chr & 15];
 
   unsigned short *ptr = frame_buffer + 8*col;
 
+  /* (Pico2Arcade: one store per pixel, the four colours in registers; a
+   * row with no character pixels is the playfield's alone - upstream
+   * stored each pixel up to twice and read the latch for every one) */
+  if(latch & 8) {                   /* playfield off: the characters alone */
+    for(char r=0;r<8;r++,ptr+=224) {
+      unsigned short fg_pix = *fgtile++;
+      for(char c=0;c<8 && fg_pix;c++,fg_pix>>=2)
+        if(fg_pix & 3) ptr[c] = fgcol;
+    }
+    return;
+  }
+  const unsigned short c0 = colors[0], c1 = colors[1], c2 = colors[2], c3 = colors[3];
+  const unsigned short pal[4] = { c0, c1, c2, c3 };
   // 8 pixel rows per tile
-  for(char r=0;r<8;r++,ptr+=(224-8)) {
+  for(char r=0;r<8;r++,ptr+=224) {
     unsigned short bg_pix = *tile++;
     unsigned short fg_pix = *fgtile++;
-    // 8 pixel columns per tile
-    for(char c=0;c<8;c++,bg_pix>>=2,fg_pix>>=2) {
-      if(!(digdug_video_latch & 8)) *ptr = colors[bg_pix&3];
-      if(fg_pix & 3) *ptr = *ptr = fgcol;
-      ptr++;
+    if(!fg_pix) {
+      for(char c=0;c<8;c++,bg_pix>>=2) ptr[c] = pal[bg_pix&3];
+    } else {
+      // 8 pixel columns per tile
+      for(char c=0;c<8;c++,bg_pix>>=2,fg_pix>>=2)
+        ptr[c] = (fg_pix & 3) ? fgcol : pal[bg_pix&3];
     }
   }
 }
