@@ -221,6 +221,7 @@ extern "C" void pico_config_flush(void);              /* pico_config.cpp: write 
 #ifdef PICO_DUO_XL
 extern "C" volatile int g_xl_game_screen;            /* video.cpp: the Game screen row */
 extern "C" void pico_config_save_game_screen(int s);  /* pico_config.cpp */
+extern "C" bool pico_input_xl_held(int bit);         /* pico_input.cpp: an expander button down (3: Yellow) */
 #endif
 #include "pico_audio.h"                              /* the Sound row: pico_audio_*_sound_output */
 #endif
@@ -871,6 +872,20 @@ extern "C" void pico_menu_pick_and_load(void) {
                 vol_shown = pico_audio_get_volume_pct();
                 draw_volume(tft);
             }
+#ifdef PICO_DUO_XL
+            /* Yellow: the next Game screen setting, as in a game (video.cpp
+             * xl_tv_watch) - the menus follow it at once (video_xl_service);
+             * held when the list comes up (from a game): not a press */
+            {
+                static bool yellow_was = true;
+                const bool yellow = pico_input_xl_held(3);
+                if (yellow && !yellow_was) {
+                    pico_config_save_game_screen((g_xl_game_screen + 1) % 4);
+                    draw_menu(tft, sel);
+                }
+                yellow_was = yellow;
+            }
+#endif
             /* UP / DOWN: a press moves one row (wrapping at the ends); held,
              * it repeats after 400 ms every 120 ms, stopping at the first /
              * last row so it doesn't race round the list. */
