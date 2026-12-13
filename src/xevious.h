@@ -415,6 +415,84 @@ static inline void PICO_HOT_RAM(xevious_blit_tilemap_row)(short row, unsigned ch
   const unsigned char *videoram = vb + (bg ? XEV_BGVIDEO : XEV_FGVIDEO);
   const unsigned char *colorram = vb + (bg ? XEV_BGCOLOR : XEV_FGCOLOR);
 
+#if defined(PICO_HDMI)
+  /* Pico2Arcade, HDMI: the same picture, made cell by cell - each cell's
+   * tile, colour and palette looked up once for the 8 lines instead of once
+   * per line, a whole cell's 8 ground pixels unrolled, and a text cell with
+   * no pixels in the line skipped before its colour (bench 2026-12-13, Duo
+   * XL: ground 7.5 ms and text 2.5 ms of a 15 ms render - it tore). The
+   * original loop is below, for the other boards. */
+  unsigned char tcol[8], xfine[8];
+  for(unsigned char ry = 0; ry < 8; ry++) {
+    const unsigned short mame_x = (unsigned short)(row * 8 + ry + scrollx - dx) & 0x1ff;
+    tcol[ry] = (mame_x >> 3) & 63;
+    xfine[ry] = mame_x & 7;
+  }
+  {
+    const unsigned short mame_y = (unsigned short)(scrolly - dy + 223) & 0xff;
+    unsigned char tile_row = (mame_y >> 3) & 31;
+    unsigned char y_fine = mame_y & 7;
+    short col = 0;
+    while(col < 224) {
+      unsigned char run = y_fine + 1;
+      if(run > 224 - col) run = 224 - col;
+      int last_ti = -1;
+      unsigned char code = 0, attr = 0;
+      const unsigned short *cmap = nullptr;
+      unsigned short c1 = 0;
+      for(unsigned char ry = 0; ry < 8; ry++) {
+        const int ti = tile_row * 64 + tcol[ry];
+        if(ti != last_ti) {
+          last_ti = ti;
+          code = videoram[ti];
+          attr = colorram[ti];
+          if(bg) cmap = xevious_cmap_bg[(((attr & 0x3c) >> 2) | ((code & 0x80) >> 3) | ((attr & 3) << 5)) & 0x7f];
+          else   c1 = xevious_cmap_fg[(((attr & 3) << 4) | ((attr & 0x3c) >> 2)) & 0x3f][1];
+        }
+        const unsigned char sx = (attr & 0x40) ? (7 - xfine[ry]) : xfine[ry];
+        unsigned short *ptr = frame_buffer + ry * 224 + col;
+        if(bg) {
+          const unsigned int packed = xevious_bgtiles[code | ((attr & 1) << 8)][sx];
+          if(!(attr & 0x80)) {
+            if(run == 8 && y_fine == 7) {
+              ptr[0] = cmap[packed & 3];         ptr[1] = cmap[(packed >> 2) & 3];
+              ptr[2] = cmap[(packed >> 4) & 3];  ptr[3] = cmap[(packed >> 6) & 3];
+              ptr[4] = cmap[(packed >> 8) & 3];  ptr[5] = cmap[(packed >> 10) & 3];
+              ptr[6] = cmap[(packed >> 12) & 3]; ptr[7] = cmap[(packed >> 14) & 3];
+            } else {
+              unsigned char sh = 2 * (7 - y_fine);
+              for(unsigned char i = 0; i < run; i++, sh += 2) ptr[i] = cmap[(packed >> sh) & 3];
+            }
+          } else {
+            if(run == 8 && y_fine == 7) {
+              ptr[0] = cmap[(packed >> 14) & 3]; ptr[1] = cmap[(packed >> 12) & 3];
+              ptr[2] = cmap[(packed >> 10) & 3]; ptr[3] = cmap[(packed >> 8) & 3];
+              ptr[4] = cmap[(packed >> 6) & 3];  ptr[5] = cmap[(packed >> 4) & 3];
+              ptr[6] = cmap[(packed >> 2) & 3];  ptr[7] = cmap[packed & 3];
+            } else {
+              unsigned char sh = 2 * y_fine;
+              for(unsigned char i = 0; i < run; i++, sh -= 2) ptr[i] = cmap[(packed >> sh) & 3];
+            }
+          }
+        } else {
+          const unsigned char bits = xevious_fgtiles[code][sx];
+          if(!bits || !c1) continue;              /* pen 0 transparent */
+          if(!(attr & 0x80)) {
+            unsigned char sh = 7 - y_fine;
+            for(unsigned char i = 0; i < run; i++, sh++) if((bits >> sh) & 1) ptr[i] = c1;
+          } else {
+            unsigned char sh = y_fine;
+            for(unsigned char i = 0; i < run; i++, sh--) if((bits >> sh) & 1) ptr[i] = c1;
+          }
+        }
+      }
+      col += run;
+      tile_row = (tile_row - 1) & 31;           /* next cell, MAME y decreasing */
+      y_fine = 7;
+    }
+  }
+  return;
+#endif
   for(unsigned char ry = 0; ry < 8; ry++) {
     unsigned short mame_x = (unsigned short)(row * 8 + ry + scrollx - dx) & 0x1ff;
     unsigned char tile_col = (mame_x >> 3) & 63;

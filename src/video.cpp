@@ -1856,9 +1856,13 @@ static bool PICO_HOT_RAM(lcd_step)(void) {
       lcd_ov_dirty = false;
       const int bar = (LCD_W - wide_w) / 2;
       if (bar >= LCD_OV_W + 1) {
+        /* (through DMA, as the bands: pushImage / fillRect here didn't
+         * place it - each box went on where the last ended, a column of
+         * them down the bar, bench 2026-12-13) */
+        if (!(g_show_fps && lcd_ov_have)) memset(lcd_ov_px, 0, sizeof(lcd_ov_px));
         tft.startWrite();
-        if (g_show_fps && lcd_ov_have) tft.pushImage(LCD_OV_X, LCD_OV_Y, LCD_OV_W, LCD_OV_H, lcd_ov_px);
-        else                           tft.fillRect(LCD_OV_X, LCD_OV_Y, LCD_OV_W, LCD_OV_H, TFT_BLACK);
+        if (tft.DMA_Enabled) { tft.pushImageDMA(LCD_OV_X, LCD_OV_Y, LCD_OV_W, LCD_OV_H, lcd_ov_px); tft.dmaWait(); }
+        else                 tft.pushImage(LCD_OV_X, LCD_OV_Y, LCD_OV_W, LCD_OV_H, lcd_ov_px);
         tft.endWrite();
         return true;
       }
