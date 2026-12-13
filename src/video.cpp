@@ -1963,7 +1963,12 @@ static bool PICO_HOT_RAM(lcd_step)(void) {
       if (lcd_render_busy) return true;     /* (due once the render is done - it is, here) */
       lcd_game_due = false;
       lcd_src_game = true;
-      const int mode = g_scale_mode, step = g_stretch & 6;   /* (even steps: 186 / 224 / 268 / 320) */
+      /* Both (HDMI on too): the LCD picks the nearest pixels, whatever the
+       * Scale - bench 2026-12-13: a smooth band took 682 us to make against
+       * 595 us to send, and the LCD only has the ~5 ms after the render:
+       * 10 frames/s. LCD alone: the Scale as set. */
+      const int mode = (xl_hdmi_pins_on && xl_lcd_game_on) ? SCALE_DROP : g_scale_mode;
+      const int step = g_stretch & 6;                        /* (even steps: 186 / 224 / 268 / 320) */
       if (mode != wide_built_mode || step != wide_built_step) wide_build(mode, step);
       wide_sp_row[0] = wide_sp_row[1] = -1;                  /* a new frame */
       if (wide_w != lcd_game_w) { lcd_x = 0; lcd_w = LCD_W; lcd_game_w = wide_w; }   /* sides cleared once */
@@ -2194,6 +2199,7 @@ static void xl_hdmi_pins(bool on) {
 }
 static void xl_game_screen_apply(void) {
   const int gs = (g_xl_game_screen >= 0 && g_xl_game_screen <= 3) ? g_xl_game_screen : 0;
+  lcd_step_max = 0;                          /* (measured again: the steps' cost changes with the mode) */
   const bool hdmi_only = gs == 1 || (gs == 0 && xl_tv_seen);
   xl_hdmi_pins(gs != 2 && !(gs == 0 && !xl_tv_seen));
   if (hdmi_only) {
