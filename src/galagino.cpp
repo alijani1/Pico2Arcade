@@ -906,6 +906,9 @@ XEVIOUS_END
   // the HDMI frame rate (one vblank pulse per frame).
   extern volatile uint32_t g_hdmi_render_us, g_hdmi_render_n;   /* video.cpp stats line */
   const uint32_t render_t0 = micros();
+#ifdef PICO_DUO_XL
+  { extern void video_xl_render_start(void); video_xl_render_start(); }   /* (diagnosis: tearing) */
+#endif
   /* each strip drawn straight into the HDMI frame buffer once the game
    * picture is up (video_hdmi_strip; render_line keeps ahead of the beam):
    * no 3.5 KB copy per strip; before that, into the strip buffer as ever */

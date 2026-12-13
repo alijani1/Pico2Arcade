@@ -39,6 +39,11 @@ Z80 cpu[3];    // up to three z80 supported
 // summed CPU-emulation time of those frames, written by core 1.
 volatile unsigned long g_emu_frames = 0;
 volatile unsigned long g_emu_us_sum = 0;
+/* Diagnosis (the Duo XL's tearing, video.cpp video_xl_render_start): core 1
+ * is between the vblank notification and its wait for the next one - the
+ * emulated frame, then (galagino.cpp emulation_task) the high scores and the
+ * USB host - and the longest such stretch (us). */
+volatile unsigned long g_emu_busy = 0, g_emu_busy_t0 = 0, g_emu_busy_max = 0;
 
 unsigned char *memory;
 
@@ -885,9 +890,13 @@ XEVIOUS_END
   #ifndef SINGLE_MACHINE
     || (machine == MCH_MENU)
   #endif
-    )   
+    ) {
+    { unsigned long d = micros() - g_emu_busy_t0; if (g_emu_busy && d > g_emu_busy_max) g_emu_busy_max = d; }
+    g_emu_busy = 0;
     ulTaskNotifyTake(1, 0xffffffffUL);
-  else
+    g_emu_busy_t0 = micros();
+    g_emu_busy = 1;
+  } else
     // give a millisecond delay to make the watchdog happy
     vTaskDelay(1);
 

@@ -153,6 +153,22 @@ struct xl_timing_tag { typedef const struct dvi_timing *pimoroni::DVHSTX::*type;
 template <typename Tag, typename Tag::type M> struct xl_member_of { friend typename Tag::type xl_member(Tag) { return M; } };
 template struct xl_member_of<xl_timing_tag, &pimoroni::DVHSTX::timing_mode>;
 static struct dvi_timing xl_timing_ram;
+/* (the same way to the driver's line counter: where the beam is) */
+struct xl_scanline_tag { typedef volatile int pimoroni::DVHSTX::*type; friend type xl_member(xl_scanline_tag); };
+template struct xl_member_of<xl_scanline_tag, &pimoroni::DVHSTX::v_scanline>;
+/* Diagnosis of the tearing (bench 2026-12-12: Galaga too, which the Fruit Jam
+ * shows clean): at each render's start (galagino.cpp update_screen) - is core
+ * 1 still in its emulated frame (it then changes the game's video memory
+ * under the render), and how far the beam is already (the output line: 0 to
+ * the blanking's lines are the vertical blank, the picture after). */
+extern "C" volatile unsigned long g_emu_busy, g_emu_busy_max;
+static volatile uint32_t xl_render_overlap = 0, xl_render_late_max = 0, xl_render_n = 0;
+void video_xl_render_start(void) {
+  xl_render_n++;
+  if (g_emu_busy) xl_render_overlap++;
+  const uint32_t line = (uint32_t)(hdmi.*xl_member(xl_scanline_tag()));
+  if (line > xl_render_late_max) xl_render_late_max = line;
+}
 /* (Also: the DMA first on the bus. Only in a game, HDMI lost sync every few
  * seconds (bench 2026-12-11, the arcade and Pico2Atari8 alike, never on the
  * game list): then both cores hammer SRAM (the emulator, the render, the
@@ -692,8 +708,23 @@ static int16_t ha_prev = 0, ha_cur = 0;                 /* the two input samples
 static uint32_t ha_pos = 0;                             /* its place between them, 16.16 */
 
 /* Core 0: top the queue up from the HDMI ring. */
+#ifdef PICO_DUO_XL
+/* Diagnosis (the HDMI sound's silence packets, ~500 a second on the bench
+ * 2026-12-12 with the ring well filled): the longest wait between two feeds,
+ * the lowest queue level a feed found, feeds the ring was short for. */
+static uint32_t ha_last_call = 0, ha_gap_max = 0, ha_level_min = 0xFFFF, ha_short = 0;
+#endif
 static void __no_inline_not_in_flash_func(hdmi_audio_feed)(void) {
   if (!hdmi_audio_on) return;
+#ifdef PICO_DUO_XL
+  {
+    const uint32_t now = time_us_32();
+    if (ha_last_call && now - ha_last_call > ha_gap_max) ha_gap_max = now - ha_last_call;
+    ha_last_call = now;
+    const uint32_t lvl = hstx_di_queue_get_level();
+    if (lvl < ha_level_min) ha_level_min = lvl;
+  }
+#endif
   const int rate = pico_audio_hdmi_rate();
   if (rate <= 0) return;
   const uint32_t step = (uint32_t)(((uint64_t)rate << 16) / HDMI_AUDIO_RATE);
@@ -701,7 +732,12 @@ static void __no_inline_not_in_flash_func(hdmi_audio_feed)(void) {
   while (hstx_di_queue_get_level() < HDMI_AUDIO_TARGET) {
     /* the input samples 4 output ones need: all there, or wait for them */
     const uint32_t need = (ha_pos + 4 * step) >> 16;
-    if (pico_audio_hdmi_avail() < need) return;         /* nothing due: the driver sends silence */
+    if (pico_audio_hdmi_avail() < need) {               /* nothing due: the driver sends silence */
+#ifdef PICO_DUO_XL
+      ha_short++;
+#endif
+      return;
+    }
     audio_sample_t f[4];
     for (int k = 0; k < 4; k++) {
       while (ha_pos >= 0x10000u) {
@@ -1470,11 +1506,47 @@ __attribute__((constructor)) static void xl_hold_lcd_clock(void) {
 #if XL_DEBUG_UART
 static bool xl_uart_up = false;
 static uint32_t xl_uart_peri = 0;
-static void xl_uart_puts(const char *s) {   /* raw, no locks: from a fault too */
+static void xl_uart_puts_raw(const char *s) {   /* waits for each character: start-up, a fault */
   for (; *s; s++) {
     if (*s == '\n') uart_putc_raw(uart0, '\r');
     uart_putc_raw(uart0, *s);
   }
+}
+/* Otherwise through a ring, sent by the UART's interrupt (lowest priority):
+ * waiting for each character, a 150-character stats line held core 0 for
+ * 13 ms at 115200 - the render and the HDMI sound's feed with it (bench
+ * 2026-12-12: the debug image's HDMI sound jittered). Core 0 only (all its
+ * callers are). A full ring drops the rest of a line. */
+static char xl_tx_ring[4096];
+static volatile uint32_t xl_tx_head = 0, xl_tx_tail = 0;
+static volatile bool xl_tx_irq_on = false;
+static void xl_uart_irq(void) {
+  while (uart_is_writable(uart0) && xl_tx_tail != xl_tx_head) {
+    uart_putc_raw(uart0, xl_tx_ring[xl_tx_tail % sizeof xl_tx_ring]);
+    xl_tx_tail++;
+  }
+  if (xl_tx_tail == xl_tx_head) uart_set_irqs_enabled(uart0, false, false);   /* (sent: quiet) */
+}
+static void xl_tx_put(char c) {
+  if (xl_tx_head - xl_tx_tail >= sizeof xl_tx_ring) return;
+  xl_tx_ring[xl_tx_head % sizeof xl_tx_ring] = c;
+  xl_tx_head++;
+}
+static void xl_uart_puts(const char *s) {
+  if (!xl_tx_irq_on) { xl_uart_puts_raw(s); return; }
+  for (; *s; s++) {
+    if (*s == '\n') xl_tx_put('\r');
+    xl_tx_put(*s);
+  }
+  const uint32_t irq = save_and_disable_interrupts();
+  xl_uart_irq();                                   /* fill the FIFO now */
+  if (xl_tx_tail != xl_tx_head) uart_set_irqs_enabled(uart0, false, true);   /* the rest as it empties */
+  restore_interrupts(irq);
+}
+/* Before a reboot (video_xl_quiesce): what is still in the ring, out. */
+static void xl_uart_flush(void) {
+  for (uint32_t t0 = time_us_32(); xl_tx_tail != xl_tx_head && time_us_32() - t0 < 200000; ) tight_loop_contents();
+  uart_tx_wait_blocking(uart0);
 }
 #endif
 extern "C" void xl_dbg_begin(void) {
@@ -1483,6 +1555,10 @@ extern "C" void xl_dbg_begin(void) {
   gpio_set_function(XL_DBG_TX_PIN, GPIO_FUNC_UART);
   xl_uart_peri = clock_get_hz(clk_peri);
   xl_uart_up = true;
+  irq_set_exclusive_handler(UART0_IRQ, xl_uart_irq);
+  irq_set_priority(UART0_IRQ, PICO_LOWEST_IRQ_PRIORITY);
+  irq_set_enabled(UART0_IRQ, true);
+  xl_tx_irq_on = true;
   xl_uart_puts("\n");
   xl_dbg("[xl] Pico2Arcade (Duo XL) start at %lu ms, %s, sys %lu MHz, peri %lu MHz\n",
          (unsigned long)millis(), watchdog_caused_reboot() ? "software restart" : "power-up",
@@ -1493,7 +1569,7 @@ extern "C" void xl_dbg(const char *fmt, ...) {
 #if XL_DEBUG_UART
   if (!xl_uart_up) return;
   if (clock_get_hz(clk_peri) != xl_uart_peri) {   /* xl_lcd_begin moved clk_peri 120 -> 240 MHz */
-    uart_tx_wait_blocking(uart0);
+    xl_uart_flush();
     uart_set_baudrate(uart0, 115200);
     xl_uart_peri = clock_get_hz(clk_peri);
   }
@@ -1514,10 +1590,10 @@ extern "C" void xl_hard_fault_c(uint32_t *sp, uint32_t exc_ret) {
   snprintf(b, sizeof b, "\n[FAULT] core %lu  pc %08lx  lr %08lx  xpsr %08lx  cfsr %08lx  exc_return %08lx\n",
            (unsigned long)get_core_num(), (unsigned long)sp[6], (unsigned long)sp[5],
            (unsigned long)sp[7], (unsigned long)*(volatile uint32_t *)0xE000ED28, (unsigned long)exc_ret);
-  xl_uart_puts(b);
+  xl_uart_puts_raw(b);
   snprintf(b, sizeof b, "[FAULT] sp %08lx  bfar %08lx  mmfar %08lx\n", (unsigned long)(uintptr_t)sp,
            (unsigned long)*(volatile uint32_t *)0xE000ED38, (unsigned long)*(volatile uint32_t *)0xE000ED34);
-  xl_uart_puts(b);
+  xl_uart_puts_raw(b);
   uart_tx_wait_blocking(uart0);
   for (;;) {}
 }
@@ -1789,6 +1865,9 @@ extern "C" void video_xl_quiesce(void) {
   if (tft.DMA_Enabled) tft.dmaWait();
   for (uint32_t t0 = time_us_32(); spi_is_busy(spi1) && time_us_32() - t0 < 2000; ) tight_loop_contents();
   busy_wait_us_32(10);
+#if XL_DEBUG_UART
+  xl_uart_flush();                          /* (the log's last lines before the restart) */
+#endif
 }
 
 /* hdmi_game_start (core 0's thread): the canvas is about to go - the LCD
@@ -2138,8 +2217,24 @@ void Video::fps_stats_tick(void) {
     Serial.printf("[video] LCD %lu frames, %lu skipped (the one before still going out); longest line callback %lu us\n",
                   (unsigned long)(lcd_frames - last_lcd), (unsigned long)(lcd_skipped - last_skip), (unsigned long)mx);
     /* (the debug UART: the same in one line - under 60 HDMI frames = stream restarts) */
-    xl_dbg("[xl] %6lu ms  game: emu %.2f ms/frame, render %lu us/frame\n", (unsigned long)now, emu_ms,
-           (unsigned long)render_us);
+    {
+      const uint32_t ov = xl_render_overlap, n = xl_render_n, late = xl_render_late_max, busy = g_emu_busy_max;
+      xl_render_overlap = xl_render_n = xl_render_late_max = 0;
+      g_emu_busy_max = 0;
+      Serial.printf("[video] tearing: %lu of %lu renders began with core 1 still emulating; core 1 busy %lu us at most; "
+                    "render began at output line %lu at the latest\n",
+                    (unsigned long)ov, (unsigned long)n, (unsigned long)busy, (unsigned long)late);
+#ifdef A8_HDMI_AUDIO
+      Serial.printf("[video] HDMI sound feed: longest wait %lu us, queue low %lu of %lu packets, %lu feeds short of samples\n",
+                    (unsigned long)ha_gap_max, (unsigned long)ha_level_min, (unsigned long)HDMI_AUDIO_TARGET, (unsigned long)ha_short);
+      xl_dbg("[xl] %6lu ms  HDMI sound feed: longest wait %lu us, queue low %lu, %lu short\n", (unsigned long)now,
+             (unsigned long)ha_gap_max, (unsigned long)ha_level_min, (unsigned long)ha_short);
+      ha_gap_max = 0; ha_level_min = 0xFFFF; ha_short = 0;
+#endif
+      xl_dbg("[xl] %6lu ms  game: emu %.2f ms/frame, render %lu us/frame; overlap %lu of %lu, core 1 busy max %lu us, render start line max %lu\n",
+             (unsigned long)now, emu_ms, (unsigned long)render_us, (unsigned long)ov, (unsigned long)n,
+             (unsigned long)busy, (unsigned long)late);
+    }
     xl_dbg("[xl] %6lu ms  game: screen %.1f emu %.1f fps, HDMI %lu frames, line IRQ %lu us/s (longest %lu), LCD %lu (+%lu skipped), XIP miss %luk/s\n",
            (unsigned long)now, scr_fps, emu_fps, (unsigned long)hdmi_frames_s, (unsigned long)us,
            (unsigned long)mx, (unsigned long)(lcd_frames - last_lcd), (unsigned long)(lcd_skipped - last_skip),
