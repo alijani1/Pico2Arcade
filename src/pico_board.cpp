@@ -71,6 +71,8 @@ board_pins_t g_pins = {
 /* Duo Ultimate XL PCB (GameAdapterRGBPico data/duoxlpcb.json), hosted: the
  * Duo's mapping. Device buttons on the PCA9555 expander (pico_board.h
  * XL_EXP_PIN, bits 0-9): A = Red (0) or Yellow (3), B = Green (1) or Blue (2),
+ * (Yellow since 2026-12-12: in a game it steps the Game screen setting -
+ * video.cpp xl_screen_watch - so A is Red alone),
  * Black (4) = START, White (5) = COIN, Menu (6); the Joy-Con click (7) fires;
  * the left / right side buttons (8 / 9) step the game list up / down.
  * Directions: the Joy-Con (ADC 44 X / 45 Y) and the port 1 DB9 stick (up 32,
@@ -80,7 +82,7 @@ board_pins_t g_pins = {
  * there, pico_board.h.) */
 board_pins_t g_pins = {
     /* up down left right */ XL_DEBUG_UART ? -1 : 32, 33, 37, 28,   /* (debug UART: 32 is its TX) */
-    /* fire fire2 fire3 fire4 */ XL_EXP_PIN(0), XL_EXP_PIN(3), 25, -1,
+    /* fire fire2 fire3 fire4 */ XL_EXP_PIN(0), -1, 25, -1,   /* (Yellow, 3: Game screen) */
     /* fireb fireb2 fireb3 */ XL_EXP_PIN(1), XL_EXP_PIN(2), -1,
     /* start coin menu    */ XL_EXP_PIN(4), XL_EXP_PIN(5), XL_EXP_PIN(6),
     /* nav_up nav_down    */ XL_EXP_PIN(8), XL_EXP_PIN(9),

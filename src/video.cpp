@@ -80,6 +80,7 @@ extern "C" bool pico_input_xl_tv_present(void);   /* pico_input.cpp */
 #endif
 static bool xl_lcd_game_on = true;                 /* xl_lcd_to_game: the LCD shows the game */
 static bool xl_tv_seen = false;                    /* Auto: a TV answered last time (xl_tv_watch) */
+static uint32_t xl_gs_toast_until = 0;             /* hdmi_overlay_draw: "Screen: X" till then (Yellow) */
 static void xl_tv_watch(void);
 static uint32_t lcd_step_max = 0;                  /* video_hdmi_wait_vblank: the longest LCD step, us */
 #ifndef XL_LCD_GUARD_US
@@ -1055,6 +1056,20 @@ static void hdmi_overlay_draw(void) {
     ov_spr.setCursor(2, y); ov_spr.printf("CPU %3.0f%%", ov_load); y += 10;
   }
   const int step = pic_step < 0 ? 0 : pic_step;
+#ifdef PICO_DUO_XL
+  if (xl_gs_toast_until && (int32_t)(xl_gs_toast_until - millis()) > 0) {   /* Yellow: the Game screen */
+    static const char *const GS[4] = { "Auto", "HDMI", "LCD", "Both" };
+    const int gs = (g_xl_game_screen >= 0 && g_xl_game_screen <= 3) ? g_xl_game_screen : 0;
+    ov_spr.setTextColor(TFT_YELLOW, TFT_BLACK);
+    ov_spr.setCursor(2, y); ov_spr.printf("Screen: %s", GS[gs]);
+    const uint16_t *src = (const uint16_t *)ov_spr.getPointer();
+    uint16_t *back = (ov_front == ov_buf[0]) ? ov_buf[1] : ov_buf[0];
+    for (int i = 0; i < OV_W * OV_H; i++) back[i] = __builtin_bswap16(src[i]);
+    __dmb();
+    ov_front = back;
+    return;
+  }
+#endif
   if (trial_until) {                                    /* a screen mode on trial (key m) */
     const int left = (int)((int32_t)(trial_until - millis()) + 999) / 1000;
     ov_spr.setTextColor(TFT_YELLOW, TFT_BLACK);
@@ -1979,42 +1994,77 @@ extern "C" void video_xl_quiesce(void) {
 
 /* The LCD while the game is on HDMI only. */
 static void xl_lcd_hdmi_note(void) {
+  static const char *const GS[4] = { "Auto", "HDMI", "LCD", "Both" };
+  const int gs = (g_xl_game_screen >= 0 && g_xl_game_screen <= 3) ? g_xl_game_screen : 0;
+  char line[40];
+  snprintf(line, sizeof(line), "Game screen: %s", GS[gs]);
   tft.startWrite();
   tft.fillScreen(TFT_BLACK);
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   tft.setTextFont(4);
   tft.setTextSize(1);
   tft.setTextDatum(MC_DATUM);
-  tft.drawString("Playing on HDMI", tft.width() / 2, tft.height() / 2);
+  tft.drawString("Playing on HDMI", tft.width() / 2, tft.height() / 2 - 20);
+  tft.setTextFont(2);
+  tft.drawString(line, tft.width() / 2, tft.height() / 2 + 14);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.drawString("Yellow: change", tft.width() / 2, tft.height() / 2 + 34);
   tft.setTextDatum(TL_DATUM);
   tft.endWrite();
 }
 
-/* Game screen Auto, in a game, once a second (video_hdmi_wait_vblank, core
- * 0 - the expander's I2C is core 0's too): the TV plugged in = HDMI only,
- * unplugged = the LCD, at once. (A NACK costs ~0.1 ms.) */
-static void xl_tv_watch(void) {
-  static uint32_t at = 0;
-  const uint32_t now = millis();
-  if (g_xl_game_screen != 0 || !lcd_up || !lcd_bands[0] || now - at < 1000) return;
-  at = now;
-  const bool tv = pico_input_xl_tv_present();
-  if (tv == xl_tv_seen) return;
-  if (lcd_y >= 0) { at = now - 900; return; }   /* (an LCD frame going out: again shortly) */
-  xl_tv_seen = tv;
-  if (tv) {                                 /* to HDMI only */
+/* In a game, every frame (video_hdmi_wait_vblank, core 0 - the expander's
+ * I2C is core 0's too): Yellow steps the Game screen setting (Auto -> HDMI
+ * -> LCD -> Both, saved with the rest by pico_config_flush), shown in the
+ * overlay box for 2 s; with Auto the TV is probed once a second (a NACK
+ * costs ~0.1 ms) - plugged in = HDMI only, unplugged = the LCD. A change
+ * waits for the LCD's frame going out. */
+static const char *const XL_GS_NAMES[4] = { "Auto", "HDMI", "LCD", "Both" };
+static void xl_game_screen_apply(void) {
+  const int gs = (g_xl_game_screen >= 0 && g_xl_game_screen <= 3) ? g_xl_game_screen : 0;
+  const bool hdmi_only = gs == 1 || (gs == 0 && xl_tv_seen);
+  if (hdmi_only) {
     xl_lcd_game_on = false;
     lcd_game_due = false;
     spi_set_baudrate(spi1, XL_LCD_BOTH_HZ);
     xl_lcd_hdmi_note();
-  } else {                                  /* to the LCD, at its full rate */
-    spi_set_baudrate(spi1, SPI_FREQUENCY);
+  } else {
+    spi_set_baudrate(spi1, gs == 3 ? XL_LCD_BOTH_HZ : SPI_FREQUENCY);
     lcd_band_w[0] = lcd_band_w[1] = -1;      /* (the sides black again: the note goes) */
     lcd_game_w = -1;
     xl_lcd_game_on = true;
   }
-  Serial.printf("[video] Game screen Auto: TV %s - %s\n", tv ? "plugged in" : "unplugged", tv ? "HDMI only" : "the LCD");
-  xl_dbg("[xl] %6lu ms  Game screen Auto: TV %s\n", (unsigned long)now, tv ? "plugged in" : "unplugged");
+  Serial.printf("[video] Game screen %s%s: %s, SPI1 %lu Hz\n", XL_GS_NAMES[gs],
+                gs == 0 ? (xl_tv_seen ? " (TV found)" : " (no TV)") : "",
+                hdmi_only ? "HDMI only" : "LCD on", (unsigned long)spi_get_baudrate(spi1));
+  xl_dbg("[xl] %6lu ms  Game screen %s%s: %s\n", (unsigned long)millis(), XL_GS_NAMES[gs],
+         gs == 0 ? (xl_tv_seen ? " (TV found)" : " (no TV)") : "", hdmi_only ? "HDMI only" : "LCD on");
+}
+static void xl_tv_watch(void) {
+  static uint32_t at = 0;
+  static bool yellow_was = true;            /* (held into the game: not a press) */
+  static bool pending = false;
+  if (!lcd_up || !lcd_bands[0]) return;
+  const uint32_t now = millis();
+  const bool yellow = pico_input_xl_held(3);
+  if (yellow && !yellow_was) {
+    g_xl_game_screen = (g_xl_game_screen + 1) % 4;
+    pending = true;
+    at = 0;                                 /* (Auto: probe the TV now) */
+    xl_gs_toast_until = (now + 2000) | 1;
+    ov_until = xl_gs_toast_until;
+    if (ov_show) hdmi_overlay_draw();
+  }
+  yellow_was = yellow;
+  if (g_xl_game_screen == 0 && now - at >= 1000) {
+    at = now;
+    const bool tv = pico_input_xl_tv_present();
+    if (tv != xl_tv_seen) { xl_tv_seen = tv; pending = true; }
+  }
+  if (pending && lcd_y < 0) {               /* (an LCD frame going out: next time) */
+    pending = false;
+    xl_game_screen_apply();
+  }
 }
 
 /* hdmi_game_start (core 0's thread): the canvas is about to go - the LCD
