@@ -231,6 +231,8 @@ void video_xl_render_start(void) {
 #ifndef XL_HSTX_SLEW_FAST
 #define XL_HSTX_SLEW_FAST 0
 #endif
+static void xl_hdmi_pins_reset(void);       /* video.cpp, the Duo XL's LCD part */
+static void xl_hdmi_pins(bool on);
 static void xl_timing_to_ram(void) {
   bus_ctrl_hw->priority = BUSCTRL_BUS_PRIORITY_DMA_W_BITS | BUSCTRL_BUS_PRIORITY_DMA_R_BITS;
   for (int i = 12; i <= 19; ++i) {
@@ -238,6 +240,7 @@ static void xl_timing_to_ram(void) {
                                XL_HSTX_DRIVE_MA >= 8 ? GPIO_DRIVE_STRENGTH_8MA : GPIO_DRIVE_STRENGTH_4MA);
     gpio_set_slew_rate(i, XL_HSTX_SLEW_FAST ? GPIO_SLEW_RATE_FAST : GPIO_SLEW_RATE_SLOW);
   }
+  xl_hdmi_pins_reset();                     /* (the driver's start gave the pins to the HSTX again) */
   const struct dvi_timing *t = hdmi.*xl_member(xl_timing_tag());
   if (!t || t == &xl_timing_ram) return;
   xl_timing_ram = *t;
@@ -1987,6 +1990,10 @@ static void xl_lcd_begin(void) {
 extern "C" void video_xl_service(void) {
   if (!lcd_up) return;
   if (!hdmi_game) {
+    /* the game list: Game screen LCD = no HDMI here either (the row's change
+     * at once); the LCD shows the list in every setting - HDMI only, with no
+     * TV, would leave no screen to change it back on */
+    xl_hdmi_pins(g_xl_game_screen != 2);
     static uint32_t last = 0, last_fr = 0, last_lcd = 0;
     const uint32_t now = millis();
     if (now - last >= 1000) {
@@ -2068,6 +2075,7 @@ static const char *const XL_GS_NAMES[4] = { "Auto", "HDMI", "LCD", "Both" };
  * the line interrupt keep running: the game is paced by its frames
  * (video_hdmi_wait_vblank) and renders into its frame buffer. */
 static bool xl_hdmi_pins_on = true;
+static void xl_hdmi_pins_reset(void) { xl_hdmi_pins_on = true; }
 static void xl_hdmi_pins(bool on) {
   if (on == xl_hdmi_pins_on) return;
   xl_hdmi_pins_on = on;
