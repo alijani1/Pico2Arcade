@@ -62,9 +62,18 @@ extern "C" volatile int g_stretch;       /* video.cpp: landscape Width step */
  * include/arcade.hpp: 0x9A1000-0x9FEFFF unused), written by
  * pico_config_flush - when a game is picked and before every restart, as on
  * the Fruit Jam (a flash write stops the HDMI picture for a moment). */
-#ifndef XL_CFG_PHYS
-#define XL_CFG_PHYS 0x9FE000u
-#endif
+/* (0x9FE000: two sectors below the drive. Seen through the chain-boot
+ * window, as the high scores are - pico_hiscore.cpp hs_locate: XIP_BASE +
+ * 0x9FE000 is outside the window and faulted, bench 2026-12-12.) */
+#include "pico_romfs.h"
+static uint32_t xl_cfg_phys;
+static const uint8_t *xl_cfg_xip;
+static void xl_cfg_locate(void) {
+    const uint8_t *xip; uint32_t phys, size;
+    romfs_location(&xip, &phys, &size);
+    xl_cfg_phys = phys - 2 * FLASH_SECTOR_SIZE;
+    xl_cfg_xip  = xip - 2 * FLASH_SECTOR_SIZE;
+}
 #include <hardware/flash.h>
 #include <hardware/sync.h>
 #include "pico_audio.h"
@@ -90,7 +99,8 @@ static void xl_cfg_now(XlCfg &c) {
     c.game_screen = (uint8_t)(g_xl_game_screen + 1);
 }
 static void xl_cfg_load(void) {
-    const XlCfg *f = (const XlCfg *)(XIP_BASE + XL_CFG_PHYS);
+    xl_cfg_locate();
+    const XlCfg *f = (const XlCfg *)xl_cfg_xip;
     if (f->magic != XL_CFG_MAGIC) return;
     g_show_fps = f->show_fps ? 1 : 0;
     if (f->scale <= SCALE_DROP) g_scale_mode = f->scale;
@@ -166,7 +176,8 @@ extern "C" void pico_config_save_game_screen(int s) { g_xl_game_screen = (s >= 0
 extern "C" void pico_config_flush(void) {   /* (the flags are written at once; the rest here) */
     XlCfg c;
     xl_cfg_now(c);
-    if (memcmp((const void *)(XIP_BASE + XL_CFG_PHYS), &c, sizeof(c)) == 0) return;   /* unchanged */
+    if (!xl_cfg_xip) xl_cfg_locate();
+    if (memcmp(xl_cfg_xip, &c, sizeof(c)) == 0) return;   /* unchanged */
     static uint8_t page[FLASH_PAGE_SIZE];
     memset(page, 0xFF, sizeof(page));
     memcpy(page, &c, sizeof(c));
@@ -174,7 +185,7 @@ extern "C" void pico_config_flush(void) {   /* (the flags are written at once; t
     if (!parked) rp2040.idleOtherCore();
     pico_audio_suspend();
     uint32_t irq = save_and_disable_interrupts();
-    pico_flash_erase_program(XL_CFG_PHYS, page, FLASH_PAGE_SIZE);
+    pico_flash_erase_program(xl_cfg_phys, page, FLASH_PAGE_SIZE);
     restore_interrupts(irq);
     pico_audio_resume();
     if (!parked) rp2040.resumeOtherCore();
