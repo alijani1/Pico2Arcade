@@ -21,6 +21,7 @@ int g_frame_hz = 30;
 #if defined(PICO_GALAGINO_LANDSCAPE_AREA) && defined(PICO_GALAGINO_LANDSCAPE_HSCALE) && !defined(PICO_HDMI) && !defined(PICO_DUO_XL)
 #define LCD_STREAM_BOARD 1
 extern "C" bool video_lcd_stream_on(void);
+extern "C" int video_lcd_stream_div(void);
 extern "C" void video_lcd_stream_begin(void);
 extern "C" void video_lcd_stream_late(uint32_t core0_us, bool late);
 #endif
@@ -1003,21 +1004,36 @@ XEVIOUS_END
   /* Quad / Duo 5200, landscape: the whole frame every 60 Hz frame, the LCD's
    * bands sent while it's drawn (video.cpp, Streaming) - the half rate below
    * showed 30 frames a second, each two halves from two emulated frames */
-  g_frame_hz = video_lcd_stream_on() ? 60 : 30;
-  if (g_frame_hz == 60) {
+  /* (too slow for every frame - Xevious: 25.7 ms - the whole frame every 2nd
+   * (div 2), the emulator's 2nd vblank given in the render once its time is
+   * up: a picture is one emulated frame, from its snapshot where the game
+   * has one, never two halves from two) */
+  const int div = video_lcd_stream_on() ? video_lcd_stream_div() : 0;
+  g_frame_hz = div == 1 ? 60 : 30;
+  if (div) {
+    const uint32_t mid = frame_base + 16667u, period = div == 2 ? 33333u : 16667u;
+    const uint32_t deadline = frame_base + period;
+    bool mid_given = div == 1;
     video_lcd_stream_begin();
     for(int c=0;c<36;c+=6) {
-      for(int k=0;k<6;k++) { render_line(c+k); tft.write(frame_buffer, 224*8); }
+      for(int k=0;k<6;k++) {
+        render_line(c+k); tft.write(frame_buffer, 224*8);
+        if (!mid_given && (int32_t)(micros() - mid) >= 0) { xTaskNotifyGive(emulationtask); mid_given = true; }
+      }
       snd_transmit();
     }
-    const uint32_t deadline = frame_base + 16667u;
     const uint32_t core0_us = micros() - t0;
     video_lcd_stream_late(core0_us, (int32_t)(micros() - deadline) > 0);
+    if (!mid_given) {
+      while ((int32_t)(mid - micros()) > 1500) delay(1);
+      while ((int32_t)(mid - micros()) > 0) tight_loop_contents();
+      xTaskNotifyGive(emulationtask);
+    }
     while ((int32_t)(deadline - micros()) > 1500) delay(1);
     while ((int32_t)(deadline - micros()) > 0) tight_loop_contents();
     xTaskNotifyGive(emulationtask);           /* one vblank: one emulated frame */
-    frame_base += 16667u;
-    if ((int32_t)(micros() - frame_base) > 16667) frame_base = micros();
+    frame_base += period;
+    if ((int32_t)(micros() - frame_base) > (int32_t)period) frame_base = micros();
   } else
 #endif
   {

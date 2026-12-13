@@ -2607,15 +2607,21 @@ static void push_landscape_wide(void) {
  * runs during the render instead of after it, where render + send didn't fit
  * one 16.7 ms frame and the screen ran at 30 (two halves from two emulated
  * frames). Frames that run late too often (a heavy game, Smooth at 320):
- * streaming off for the game, back to the half rate (video_lcd_stream_late). */
+ * streaming off for the game, back to the half rate (video_lcd_stream_late).
+ * (Later the same day: instead of the half rate, the whole frame streamed
+ * every 2nd 60 Hz frame (video_lcd_stream_div 2) - Xevious took 25.7 ms of
+ * core 0 a frame on the Quad; at the half rate each picture was two halves
+ * from two emulated frames, wavy as it scrolls; now one frame, its snapshot.) */
 #define LCD_STREAM 1
 static bool lw_stream_ok = true, lw_streaming = false;
 static int lw_y0 = -1, lw_b = 0;
 static uint32_t lw_late = 0, lw_frames = 0, lw_core0_max = 0, lw_late_s = 0;
-/* the FPS box's line 'C0' (core 0's longest frame, last second) or, once off,
- * 'OFF' (its longest in the 120 frames that turned it off) - no USB needed */
-static uint32_t lw_core0_last = 0, lw_off_us = 0;
-extern "C" bool video_lcd_stream_on(void) { return is_landscape_locked && lw_stream_ok && tft.DMA_Enabled; }
+/* the FPS box's last line: the rate (60 / 30) and core 0's longest frame in
+ * the last second - no USB needed */
+static uint32_t lw_core0_last = 0;
+extern "C" bool video_lcd_stream_on(void) { return is_landscape_locked && tft.DMA_Enabled; }
+/* 1: a picture every 60 Hz frame; 2: every 2nd (too slow for 1: video_lcd_stream_late) */
+extern "C" int video_lcd_stream_div(void) { return lw_stream_ok ? 1 : 2; }
 extern "C" void video_lcd_stream_begin(void) { lw_streaming = true; }
 /* galagino.cpp, after each streamed frame: core 0's time for it (render,
  * scaling, waits for the panel) and whether it ran past its 16.7 ms */
@@ -2623,10 +2629,9 @@ extern "C" void video_lcd_stream_late(uint32_t core0_us, bool late) {
   if (core0_us > lw_core0_max) lw_core0_max = core0_us;
   if (late) { lw_late++; lw_late_s++; }
   if (++lw_frames < 120) return;
-  if (lw_late > 30) {
+  if (lw_late > 30 && lw_stream_ok) {
     lw_stream_ok = false;
-    lw_off_us = lw_core0_max;
-    Serial.printf("[video] LCD streaming off for this game: %lu of 120 frames late (core 0 %lu us at most) - half rate\n",
+    Serial.printf("[video] LCD streaming off for this game: %lu of 120 frames late (core 0 %lu us at most) - every 2nd frame\n",
                   (unsigned long)lw_late, (unsigned long)lw_core0_max);
   }
   lw_late = 0;
@@ -2808,8 +2813,8 @@ static void draw_fps_overlay(float scr_fps, float emu_fps, float emu_ms) {
     tft.setCursor(x, 60);  tft.printf("HS %c %u", g_hs_state, g_hs_saves);
 #ifdef LCD_STREAM
     tft.setCursor(x, 70);                    /* core 0's frame (of 16.7 ms): streaming / turned off */
-    if (lw_stream_ok) tft.printf("C0 %4.1f", lw_core0_last / 1000.0f);
-    else              tft.printf("OFF%4.1f", lw_off_us / 1000.0f);
+    /* (the rate, then core 0's longest frame in ms: of 16.7 at 60, 33.3 at 30) */
+    if (tft.DMA_Enabled) tft.printf("%s%5.1f", lw_stream_ok ? "60" : "30", lw_core0_last / 1000.0f);
 #endif
     return;
   }
@@ -2956,9 +2961,10 @@ void Video::fps_stats_tick(void) {
   Serial.printf("[video] screen %.1f fps  emu %.1f fps  cpu %.2f ms/frame (%.0f%%)\n",
                 scr_fps, emu_fps, emu_ms, emu_ms / FRAME_BUDGET_MS * 100.0f);
 #ifdef LCD_STREAM
-  if (lw_stream_ok && is_landscape_locked) {
-    Serial.printf("[video] LCD streaming: core 0 %lu us a frame at most (of 16667), %lu late\n",
-                  (unsigned long)lw_core0_max, (unsigned long)lw_late_s);
+  if (is_landscape_locked && tft.DMA_Enabled) {
+    Serial.printf("[video] LCD streaming, %d Hz: core 0 %lu us a frame at most (of %lu), %lu late\n",
+                  lw_stream_ok ? 60 : 30, (unsigned long)lw_core0_max,
+                  lw_stream_ok ? 16667ul : 33333ul, (unsigned long)lw_late_s);
     lw_core0_last = lw_core0_max;
     lw_core0_max = 0;
     lw_late_s = 0;
