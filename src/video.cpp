@@ -1817,6 +1817,15 @@ static void lcd_init_panel(void) {
   spi.beginTransaction(SPISettings(SPI_FREQUENCY, MSBFIRST, TFT_SPI_MODE));
   spi.endTransaction();
   tft.init();
+#ifdef XL_LCD_DRIVE_MA
+  /* (A test with a slower SPI_FREQUENCY: the LCD's pins - SCK 10, MOSI 27,
+   * D/C 3 - at the weakest drive, slow edges: less coupled into HDMI.) */
+  for (int pin : { TFT_SCLK, TFT_MOSI, TFT_DC }) {
+    gpio_set_drive_strength(pin, XL_LCD_DRIVE_MA >= 8 ? GPIO_DRIVE_STRENGTH_8MA : XL_LCD_DRIVE_MA >= 4 ? GPIO_DRIVE_STRENGTH_4MA
+                                                                                                     : GPIO_DRIVE_STRENGTH_2MA);
+    gpio_set_slew_rate(pin, GPIO_SLEW_RATE_SLOW);
+  }
+#endif
   tft.setRotation(XL_TFT_ROTATION);
   tft.setSwapBytes(false);                  /* frame_buf / the bands are byte-swapped already */
   tft.fillScreen(TFT_BLACK);                /* the panel's RAM is random after power-up */
@@ -1930,9 +1939,17 @@ static void xl_lcd_to_game(void) {
 /* Video::write, a finished game frame (core 0): the render is over; every
  * XL_LCD_FRAME_DIV-th frame to the LCD, if the one before has gone out (else
  * skipped). */
+/* (A test, -DXL_LCD_IN_GAME=0: the LCD keeps its last menu picture in a
+ * game - HDMI lost sync and showed garbled lines only in games, with the
+ * firmware's timing clean (bench 2026-12-12); in a game the LCD's SPI runs
+ * at 120 MHz all the time, its clock on GPIO 10 next to the HSTX pins 12-19.) */
+#ifndef XL_LCD_IN_GAME
+#define XL_LCD_IN_GAME 1
+#endif
 static void xl_lcd_frame_done(void) {
   static uint32_t n = 0;
   lcd_render_busy = false;
+  if (!XL_LCD_IN_GAME) return;
   if (++n % XL_LCD_FRAME_DIV) return;
   if (lcd_y < 0 && !lcd_game_due) lcd_game_due = true;
   else lcd_skipped++;
