@@ -2044,7 +2044,7 @@ extern "C" __attribute__((naked)) void isr_hardfault(void) {
 
 extern SPIClassRP2040 spi;                  /* TFT_eSPI's SPI1 object (TFT_eSPI_RP2040.c) */
 #ifndef XL_TFT_ROTATION
-#define XL_TFT_ROTATION 1                   /* landscape, as the adapter's */
+#define XL_TFT_ROTATION 3                   /* landscape, as the adapter's (1 showed upside down on the XL PCB, 2026-12-13) */
 #endif
 #ifndef XL_LCD_FRAME_DIV
 #define XL_LCD_FRAME_DIV 1                  /* a game frame to the LCD every HDMI frame (was 2; since the LCD
