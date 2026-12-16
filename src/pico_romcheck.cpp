@@ -292,7 +292,13 @@ extern "C" bool romcheck_zip(const char *zipPath, char *why, size_t whyLen) {
     if (!set) return true;                           /* no table: not checked */
     uint8_t *zip = nullptr;
     size_t size = 0;
+#ifdef PICO_SD
+    /* (from the card only the headers: a big merged zip needs no room - the
+     * Duo XL has no PSRAM) */
+    if (!romfs_slurp_headers(zipPath, &zip, &size)) { snprintf(why, whyLen, "can't read the zip"); return false; }
+#else
     if (!romfs_slurp(zipPath, &zip, &size)) { snprintf(why, whyLen, "can't read the zip"); return false; }
+#endif
     bool ok = true;
     int missing = 0, wrong = 0;
     const char *first = nullptr;

@@ -557,6 +557,17 @@ picture (Dec 2026):
   XL doesn't (its rev-1 board browned out when 5 V came back), so the game
   list's settings are written when the game is left, just before the
   restart.
+- **microSD** (SPI0: MISO 4, CS 5, SCK 6, MOSI 7; Dec 2026). With a card in at
+  power-on its games are listed with the flash drive's; a game on both comes
+  from the card. The zips are found as on the Fruit Jam: `/roms/`, then ROMS,
+  ARCADE, MAME, ROMS/ARCADE, ROMS/MAME and the root, then any folder up to 3
+  deep (`/games/arcade`, `/roms/arcade` ...). There's no PSRAM, so a zip is
+  read into the heap; the ROM check reads only its headers. A game too big
+  for the heap with its tables (Xevious) is copied into a flash cache
+  (0x9A1000-0x9FDFFF) on a restart, before the USB host and HDMI start (see
+  above), and then starts by itself. After that it runs from the cache with
+  no copy, as long as the card's file is the same. With a card in, the ROM
+  Drive row shows the whole card to the PC.
 
 Debug build: `PLATFORMIO_BUILD_FLAGS="-DXL_DEBUG_UART=1" pio run -e duo_xl`
 logs to the debug UART (DB9 port 1 pin 1, 115200). It logs each stream

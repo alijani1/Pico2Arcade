@@ -174,8 +174,13 @@ static void scan_roms(void) {
     nAvail = 0;
     for (int i = 0; i < NUM_GAMES; i++) {
         bool ok = romfs_exists(games[i].zip);
+#ifdef PICO_SD
+        Serial.printf("[menu] %-12s %s %s\n", games[i].label, games[i].zip,
+                      !ok ? "missing" : romfs_from_card(games[i].zip) ? "found (SD card)" : "found");
+#else
         Serial.printf("[menu] %-12s %s %s\n", games[i].label, games[i].zip,
                       ok ? "found" : "missing");
+#endif
         if (ok) {
             badSet[i] = !romcheck_zip(games[i].zip, badWhy[i], sizeof(badWhy[i]));
             avail[nAvail++] = i;
@@ -852,6 +857,30 @@ extern "C" void pico_menu_pick_and_load(void) {
     }
 #endif
 
+#if defined(PICO_SD) && defined(PICO_DUO_XL)
+    /* A card game just copied into the flash cache (it didn't fit in the heap;
+     * pico_romfs.cpp): straight into it, as picked. */
+    if (const char *al = romfs_autolaunch()) {
+        for (int i = 0; i < nAvail && g < 0; i++) {
+            const int cand = avail[i];
+            if (strcmp(games[cand].zip, al) || badSet[cand]) continue;
+            Serial.printf("[menu] from the flash cache: %s\n", games[cand].label);
+            tft.fillScreen(TFT_BLACK);
+            tft.setTextSize(2);
+            MENU_BIG(tft);
+            tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+            tft.setCursor(10, 100);
+            tft.printf("Loading %s...", games[cand].label);
+            MENU_FONT1(tft);
+#ifdef A8_MENU_MUSIC
+            pico_audio_menu_sound(0, 0);
+#endif
+            if (games[cand].loader()) g = cand;
+            else show_load_error(tft, cand);
+        }
+    }
+#endif
+
     while (g < 0) {
 #ifdef A8_MENU_MUSIC
         pico_audio_menu_sound(24000, 1);  /* (again after a load that failed; else a no-op) */
@@ -1049,6 +1078,21 @@ extern "C" void pico_menu_pick_and_load(void) {
 #endif
 #endif
             if (games[cand].loader()) g = cand;
+#if defined(PICO_SD) && defined(PICO_DUO_XL)
+            /* from the card, too big for the heap with its tables (no PSRAM):
+             * into the flash cache on a restart, then started (pico_romfs.cpp) */
+            else if (romfs_card_cache_request(games[cand].zip)) {
+                tft.fillScreen(TFT_BLACK);
+                tft.setTextSize(2);
+                MENU_BIG(tft);
+                tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+                tft.setCursor(10, 100);
+                tft.printf("Copying %s...", games[cand].label);
+                MENU_FONT1(tft);
+                delay(300);
+                handoff_relaunch_arcade();
+            }
+#endif
             else show_load_error(tft, cand);
             break;
           }

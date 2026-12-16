@@ -66,21 +66,44 @@ extern "C" const char *romfs_where(void) { return "/roms/ on the SD card"; }
  * flash drive - /roms/<name>.zip, the name in ROMS, ARCADE, MAME, ROMS/ARCADE,
  * ROMS/MAME or the root - then by name in any folder 3 deep. It is read
  * whole into PSRAM (romfs_slurp; freed by the loader), so starting a game
- * from the card writes no flash. */
+ * from the card writes no flash.
+ * Duo XL PCB (PICO_DUO_XL; 2026-12-16): its microSD on SPI0 - MISO 4, CS 5,
+ * SCK 6, MOSI 7 (GameAdapterRGBPico docs/DUO_XL_SCHEMATIC.md). No PSRAM: a
+ * zip goes into the heap (most are 13-45 KB); one that doesn't fit with its
+ * game's tables (Xevious) is copied into a flash cache on a restart, before
+ * the USB host and HDMI start (sd_cache_*, below), and run from there. A game
+ * not on the card comes from the flash drive, on both boards. */
 #include <SD.h>
 #include <SPI.h>
 #ifndef PICO_SD_SPI_MHZ
 #define PICO_SD_SPI_MHZ 25
 #endif
+#ifdef PICO_DUO_XL
+#define SD_PIN_MISO 4
+#define SD_PIN_CS   5
+#define SD_PIN_SCK  6
+#define SD_PIN_MOSI 7
+#else
+#define SD_PIN_MISO PIN_SD_DAT0_MISO
+#define SD_PIN_CS   PIN_SD_DAT3_CS
+#define SD_PIN_SCK  PIN_SD_CLK
+#define SD_PIN_MOSI PIN_SD_CMD_MOSI
+#endif
 static bool sd_on = false;
 static const int SD_SEARCH_DEPTH = 3;
 
 static bool sd_begin(void) {
-    SPI.setRX(PIN_SD_DAT0_MISO);
-    SPI.setTX(PIN_SD_CMD_MOSI);
-    SPI.setSCK(PIN_SD_CLK);
-    const bool ok = SD.begin(PIN_SD_DAT3_CS, SD_SCK_MHZ(PICO_SD_SPI_MHZ), SPI);
-    Serial.printf("[romfs] SD card (SPI, %d MHz): %s\n", PICO_SD_SPI_MHZ, ok ? "found" : "none");
+    const unsigned long t0 = millis();
+    SPI.setRX(SD_PIN_MISO);
+    SPI.setTX(SD_PIN_MOSI);
+    SPI.setSCK(SD_PIN_SCK);
+    const bool ok = SD.begin(SD_PIN_CS, SD_SCK_MHZ(PICO_SD_SPI_MHZ), SPI);
+    Serial.printf("[romfs] SD card (SPI, %d MHz): %s (%lu ms)\n", PICO_SD_SPI_MHZ, ok ? "found" : "none",
+                  (unsigned long)(millis() - t0));
+#ifdef PICO_DUO_XL
+    xl_dbg("[romfs] %5lu ms  SD card %s (%lu ms)\n", (unsigned long)millis(), ok ? "found" : "none",
+           (unsigned long)(millis() - t0));
+#endif
     return ok;
 }
 
@@ -120,13 +143,28 @@ static bool sd_find(const char *path, char *out, size_t cap) {
     return sd_search("", name, SD_SEARCH_DEPTH, out, cap);
 }
 
-/* A whole file from the card into PSRAM (else the heap). */
+#ifdef PICO_DUO_XL
+static const uint8_t *sd_cache_match(File &f, const char *p);   /* (below) */
+#endif
+
+/* A whole file from the card into PSRAM (else the heap; the Duo XL: its
+ * flash cache when the file is there, unchanged). */
 static bool sd_slurp(const char *path, uint8_t **out, size_t *out_sz) {
     char p[128];
     if (!sd_find(path, p, sizeof(p))) { Serial.printf("[romfs] not on the card: %s\n", path); return false; }
     File f = SD.open(p, FILE_READ);
     if (!f) { Serial.printf("[romfs] open failed: %s\n", p); return false; }
     const size_t sz = f.size();
+#ifdef PICO_DUO_XL
+    if (const uint8_t *c = sd_cache_match(f, p)) {   /* read where it is (romfs_release keeps it) */
+        f.close();
+        Serial.printf("[romfs] %s: from the flash cache\n", p);
+        *out = (uint8_t *)c;
+        *out_sz = sz;
+        return true;
+    }
+    f.seek(0);
+#endif
     uint8_t *buf = (uint8_t *)pmalloc(sz);
     if (!buf) buf = (uint8_t *)malloc(sz);
     if (!buf) { Serial.printf("[romfs] no memory for %u bytes\n", (unsigned)sz); f.close(); return false; }
@@ -137,6 +175,166 @@ static bool sd_slurp(const char *path, uint8_t **out, size_t *out_sz) {
     *out_sz = sz;
     return true;
 }
+
+/* Only the zip's local headers (the ROM check's walk: names and CRCs), each
+ * with its data left out (compressed size and extra field 0) - a merged zip of
+ * 300 KB needs no room for its data. malloc'd (romfs_release frees it). */
+static bool sd_slurp_headers(const char *path, uint8_t **out, size_t *out_sz) {
+    char p[128];
+    if (!sd_find(path, p, sizeof(p))) return false;
+    File f = SD.open(p, FILE_READ);
+    if (!f) return false;
+    const size_t CAP = 4096;
+    uint8_t *buf = (uint8_t *)malloc(CAP);
+    if (!buf) { f.close(); return false; }
+    size_t n = 0;
+    uint32_t pos = 0;
+    const uint32_t size = f.size();
+    uint8_t h[30];
+    while (pos + 30 <= size && f.seek(pos) && f.read(h, 30) == 30) {
+        if ((h[0] | h[1] << 8 | h[2] << 16 | (uint32_t)h[3] << 24) != 0x04034b50u) break;
+        const uint32_t csize = h[18] | h[19] << 8 | h[20] << 16 | (uint32_t)h[21] << 24;
+        const uint16_t nlen = h[26] | h[27] << 8, elen = h[28] | h[29] << 8;
+        if (n + 30 + nlen > CAP) { Serial.printf("[romfs] %s: more entries than the check keeps\n", p); break; }
+        memcpy(buf + n, h, 30);
+        memset(buf + n + 18, 0, 4);                    /* no data follows */
+        memset(buf + n + 28, 0, 2);                    /* no extra field */
+        if (f.read(buf + n + 30, nlen) != nlen) break;
+        n += 30 + nlen;
+        pos += 30 + nlen + elen + csize;
+    }
+    f.close();
+    *out = buf;
+    *out_sz = n;
+    return true;
+}
+
+#ifdef PICO_DUO_XL
+/* ── the Duo XL's flash cache for a card game too big for the heap ─────────
+ * 0x9A1000-0x9FDFFF, free in the adapter's XL flash map (its include/
+ * arcade.hpp; 0x9A0000 is Pico2Atari8's settings, 0x9FE000 ours, 0x9FF000
+ * the high scores), inside the chain-boot window: a header sector, then the
+ * zip (368 KB at most). A load from the heap that fails asks for it
+ * (romfs_card_cache_request: the header says "pending" and we restart); the
+ * next start copies the zip in (sd_cache_fill, from romfs_init: before the
+ * USB host and HDMI start - a flash write holds them still, and USB pads that
+ * suspend then may never wake on the XL) and the game list starts that game
+ * at once (romfs_autolaunch). Only sectors that differ are written: the same
+ * game again writes nothing. */
+#include <hardware/flash.h>
+#include <hardware/sync.h>
+static const uint32_t SD_CACHE_PHYS = 0x9A1000u;
+static const uint32_t SD_CACHE_DATA = SD_CACHE_PHYS + FLASH_SECTOR_SIZE;
+static const uint32_t SD_CACHE_END  = 0x9FE000u;
+static const uint32_t SD_CACHE_PENDING = 0x43445350u;   /* "PSDC": copy `game` in at the next start */
+static const uint32_t SD_CACHE_VALID   = 0x43445356u;   /* "VSDC": `file` (size bytes) is there */
+struct SdCacheHdr { uint32_t magic, size; char game[64], file[128]; };
+static char sd_autolaunch[64];
+
+static const uint8_t *sd_cache_xip(uint32_t phys) {
+    const uint8_t *xip;
+    uint32_t drive, size;
+    romfs_location(&xip, &drive, &size);
+    return xip - (drive - phys);                 /* (the chain-boot window, as the drive) */
+}
+static const SdCacheHdr *sd_cache_hdr(void) { return (const SdCacheHdr *)sd_cache_xip(SD_CACHE_PHYS); }
+
+/* One sector (core 1 already idle). */
+static void sd_cache_write(uint32_t phys, const uint8_t *data) {
+    const uint32_t irq = save_and_disable_interrupts();
+    pico_flash_erase_program(phys, data, FLASH_SECTOR_SIZE);   /* (+ the XIP timing back) */
+    restore_interrupts(irq);
+}
+/* (sector buffers from the heap, for the moment: static they'd take the
+ * games' heap) */
+static void sd_cache_write_hdr(uint32_t magic, uint32_t size, const char *game, const char *file) {
+    uint8_t *sec = (uint8_t *)malloc(FLASH_SECTOR_SIZE);
+    if (!sec) return;
+    memset(sec, 0xFF, FLASH_SECTOR_SIZE);
+    SdCacheHdr h;
+    memset(&h, 0, sizeof(h));
+    h.magic = magic;
+    h.size = size;
+    snprintf(h.game, sizeof(h.game), "%s", game);
+    snprintf(h.file, sizeof(h.file), "%s", file);
+    memcpy(sec, &h, sizeof(h));
+    if (memcmp(sd_cache_hdr(), sec, FLASH_SECTOR_SIZE)) sd_cache_write(SD_CACHE_PHYS, sec);
+    free(sec);
+}
+
+/* The cached copy, if it is `p` on the card as it is now (the whole file
+ * compared: as quick as reading it into the heap). */
+static const uint8_t *sd_cache_match(File &f, const char *p) {
+    const SdCacheHdr *h = sd_cache_hdr();
+    if (h->magic != SD_CACHE_VALID || h->size != f.size() || strncmp(h->file, p, sizeof(h->file))) return nullptr;
+    const uint8_t *c = sd_cache_xip(SD_CACHE_DATA);
+    uint8_t chunk[512];
+    for (uint32_t done = 0; done < h->size;) {
+        const uint32_t n = h->size - done < sizeof(chunk) ? h->size - done : sizeof(chunk);
+        if (f.read(chunk, n) != (int)n || memcmp(chunk, c + done, n)) return nullptr;
+        done += n;
+    }
+    return c;
+}
+
+/* At start-up (romfs_init): a pending game's zip copied in. */
+static void sd_cache_fill(void) {
+    const SdCacheHdr *h = sd_cache_hdr();
+    if (h->magic != SD_CACHE_PENDING) return;
+    char game[64];
+    snprintf(game, sizeof(game), "%.63s", h->game);
+    char p[128];
+    File f;
+    if (!sd_on || !sd_find(game, p, sizeof(p)) || !(f = SD.open(p, FILE_READ))) {
+        Serial.printf("[romfs] flash cache: %s not on the card\n", game);
+        rp2040.idleOtherCore();
+        sd_cache_write_hdr(0, 0, "", "");
+        rp2040.resumeOtherCore();
+        return;
+    }
+    const uint32_t size = f.size();
+    const unsigned long t0 = millis();
+    uint8_t *sec = (uint8_t *)malloc(FLASH_SECTOR_SIZE);
+    int written = 0;
+    bool ok = sec && size <= SD_CACHE_END - SD_CACHE_DATA;
+    rp2040.idleOtherCore();
+    for (uint32_t done = 0; ok && done < size; done += FLASH_SECTOR_SIZE) {
+        memset(sec, 0xFF, FLASH_SECTOR_SIZE);
+        const uint32_t n = size - done < FLASH_SECTOR_SIZE ? size - done : FLASH_SECTOR_SIZE;
+        if (f.read(sec, n) != (int)n) { ok = false; break; }
+        if (memcmp(sd_cache_xip(SD_CACHE_DATA + done), sec, FLASH_SECTOR_SIZE) == 0) continue;
+        sd_cache_write(SD_CACHE_DATA + done, sec);
+        written++;
+    }
+    f.close();
+    free(sec);
+    sd_cache_write_hdr(ok ? SD_CACHE_VALID : 0, ok ? size : 0, ok ? game : "", ok ? p : "");
+    rp2040.resumeOtherCore();
+    Serial.printf("[romfs] flash cache: %s (%lu bytes) %s, %d sector(s) written, %lu ms\n", p,
+                  (unsigned long)size, ok ? "copied" : "FAILED", written, (unsigned long)(millis() - t0));
+    xl_dbg("[romfs] %5lu ms  flash cache %s %s, %d sectors\n", (unsigned long)millis(), p, ok ? "ok" : "FAILED",
+           written);
+    if (ok) snprintf(sd_autolaunch, sizeof(sd_autolaunch), "%s", game);
+}
+
+extern "C" bool romfs_card_cache_request(const char *game) {
+    char p[128];
+    if (!sd_on || !sd_find(game, p, sizeof(p))) return false;
+    File f = SD.open(p, FILE_READ);
+    if (!f) return false;
+    const uint32_t size = f.size();
+    const bool cached = sd_cache_match(f, p) != nullptr;
+    f.close();
+    if (cached || size > SD_CACHE_END - SD_CACHE_DATA) return false;   /* failed from the cache / too big */
+    Serial.printf("[romfs] %s: into the flash cache at the next start\n", p);
+    rp2040.idleOtherCore();
+    sd_cache_write_hdr(SD_CACHE_PENDING, 0, game, "");
+    rp2040.resumeOtherCore();
+    return true;
+}
+
+extern "C" const char *romfs_autolaunch(void) { return sd_autolaunch[0] ? sd_autolaunch : nullptr; }
+#endif  /* PICO_DUO_XL */
 
 extern "C" bool romfs_on_card(void) { return sd_on; }
 
@@ -155,7 +353,7 @@ extern "C" uint32_t romfs_card_raw_open(void) {
     static const int mhz[] = { PICO_SD_SPI_MHZ, 12, 4 };
     for (int m : mhz) {
         if (m > PICO_SD_SPI_MHZ) continue;
-        sd_raw = factory->newCard(SdSpiConfig(PIN_SD_DAT3_CS, DEDICATED_SPI, SD_SCK_MHZ(m), &SPI));
+        sd_raw = factory->newCard(SdSpiConfig(SD_PIN_CS, DEDICATED_SPI, SD_SCK_MHZ(m), &SPI));
         if (sd_raw && !sd_raw->errorCode()) {
             Serial.printf("[romfs] SD card as a USB drive: SPI %d MHz\n", m);
             break;
@@ -264,7 +462,10 @@ static bool romfs_init_flash(void);
 extern "C" bool romfs_init(void) {
     sd_on = sd_begin();
     const bool flash_ok = romfs_init_flash();
-    if (sd_on) Serial.println("[romfs] games: the SD card");
+    if (sd_on) Serial.println("[romfs] games: the SD card (and the flash drive's not on it)");
+#ifdef PICO_DUO_XL
+    sd_cache_fill();
+#endif
     return sd_on || flash_ok;
 }
 static bool romfs_init_flash(void) {
@@ -382,17 +583,26 @@ static const uint8_t *find_file(const char *path) {
 }
 
 #ifdef PICO_SD
-extern "C" bool romfs_exists(const char *path) {
-    if (sd_on) { char p[128]; return sd_find(path, p, sizeof(p)); }
-    return find_file(path) != nullptr;
+/* (A game on the card, else the flash drive's.) */
+static bool sd_has(const char *path) {
+    char p[128];
+    return sd_on && sd_find(path, p, sizeof(p));
 }
+extern "C" bool romfs_exists(const char *path) {
+    return sd_has(path) || find_file(path) != nullptr;
+}
+extern "C" bool romfs_slurp_headers(const char *path, uint8_t **out, size_t *out_sz) {
+    if (sd_has(path)) return sd_slurp_headers(path, out, out_sz);
+    return romfs_slurp(path, out, out_sz);
+}
+extern "C" bool romfs_from_card(const char *path) { return sd_has(path); }
 #else
 extern "C" bool romfs_exists(const char *path) { return find_file(path) != nullptr; }
 #endif
 
 extern "C" bool romfs_slurp(const char *path, uint8_t **out, size_t *out_sz) {
 #ifdef PICO_SD
-    if (sd_on) return sd_slurp(path, out, out_sz);   /* (the card: into PSRAM) */
+    if (sd_has(path)) return sd_slurp(path, out, out_sz);   /* (the card: into PSRAM) */
 #endif
     const uint8_t *e = find_file(path);
     if (!e) { Serial.printf("[romfs] not found: %s\n", path); return false; }

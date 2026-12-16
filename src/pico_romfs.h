@@ -47,9 +47,24 @@ const char *romfs_where(void);
 void romfs_location(const uint8_t **xip, uint32_t *phys, uint32_t *size);
 
 #ifdef PICO_SD
-/* The Fruit Jam's SD card (pico_romfs.cpp, as Pico2Atari8): true if the games
- * come from a card (one was in at start-up). */
+/* The Fruit Jam's SD card (pico_romfs.cpp, as Pico2Atari8; the Duo XL's too):
+ * true if a card was in at start-up (its games, and the flash drive's that
+ * aren't on it). */
 bool romfs_on_card(void);
+/* True if `path`'s zip comes from the card. */
+bool romfs_from_card(const char *path);
+/* As romfs_slurp, but from the card only the zip's local headers, their data
+ * left out (the ROM check's walk; romfs_release gives it back). */
+bool romfs_slurp_headers(const char *path, uint8_t **out, size_t *out_sz);
+#ifdef PICO_DUO_XL
+/* No PSRAM: a card game whose load failed from the heap goes into a flash
+ * cache at the next start (false: not on the card, too big, or it failed from
+ * the cache already); the caller then restarts. After that start, the game
+ * it was asked for (its "/roms/<name>.zip"), for the game list to start at
+ * once; else NULL. */
+bool romfs_card_cache_request(const char *path);
+const char *romfs_autolaunch(void);
+#endif
 /* USB drive mode with a card: its sectors as they are (sector count, 0 if
  * none), read / write n 512-byte sectors, sync. */
 uint32_t romfs_card_raw_open(void);
